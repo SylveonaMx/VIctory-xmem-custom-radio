@@ -22,9 +22,10 @@ const ADAT_BLOCK_BYTES: u64 = 0x80000; // 512 KiB
 const MAX_ADAT_RANGES: usize = 512;
 const MAX_RING_BYTES: usize = 16 << 20; // 16 MiB rolling cache of recent stereo ADAT chunks
 const MAX_RING_CHUNKS: usize = 32;
-/// Broadcast-headroom RMS target (~`-26 dBFS`) so custom songs match game SFX/dialogue.
-const TARGET_RMS: f32 = 0.050;
-const INITIAL_ENV_RMS_SQ: f32 = 0.15 * 0.15;
+/// Broadcast-headroom RMS target (`-14.9 dBFS`) so custom songs sit clearly
+/// over car engines and road noise without overpowering dialogue or SFX.
+const TARGET_RMS: f32 = 0.180;
+const INITIAL_ENV_RMS_SQ: f32 = 0.18 * 0.18;
 const VIS_SAMPLES: usize = 512;
 const VIS_BAND_HZ: [f32; 16] = [
     55.0, 85.0, 130.0, 195.0, 290.0, 420.0, 620.0, 900.0, 1300.0, 1900.0, 2700.0, 3800.0, 5200.0,
@@ -1120,7 +1121,7 @@ impl StationPlayer {
         }
     }
 
-    /// Computes live spectrum bars and smoothly levels PCM volume down to game
+    /// Computes live spectrum bars and smoothly levels PCM volume to game
     /// radio headroom (`TARGET_RMS`) scaled by `radio::volume_pct()`.
     fn finalize_output(&mut self, out: &mut [f32]) {
         if out.is_empty() || self.paused || self.buffering {
@@ -1136,11 +1137,26 @@ impl StationPlayer {
             self.env_rms_sq += alpha * (block_sq - self.env_rms_sq);
         }
         let rms = self.env_rms_sq.sqrt().max(0.025);
-        let auto_gain = (TARGET_RMS / rms).clamp(0.12, 1.35);
+        let auto_gain = (TARGET_RMS / rms).clamp(0.25, 3.0);
         let gain = auto_gain * (radio::volume_pct() as f32 / 100.0);
         for s in out.iter_mut() {
-            *s = (*s * gain).clamp(-0.95, 0.95);
+            *s = soft_limit(*s * gain);
         }
+    }
+}
+
+/// Smooth soft-knee limiter keeping linear signal untouched below `0.78` and
+/// asymptotically compressing peaks below `0.98` when boosted (`150%`–`200%`).
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.78;
+    const HEAD: f32 = 0.20;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = ax - KNEE;
+        x.signum() * (KNEE + HEAD * (excess / (excess + HEAD)))
     }
 }
 
@@ -1846,9 +1862,18 @@ adat_ids = [
         }
         let after_peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(
-            after_peak < 0.20,
-            "loud full-scale signal attenuated cleanly (after_peak={after_peak})"
+            after_peak > 0.20 && after_peak < 0.45,
+            "loud full-scale sine leveled smoothly around -15 dBFS (after_peak={after_peak})"
         );
+        // Verify soft_limit engages cleanly without clipping when boosted to 200%.
+        radio::set_volume_pct(200);
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = ((i / 2) as f32 * 420.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.95;
+        }
+        player.finalize_output(&mut pcm);
+        let boosted_peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(boosted_peak <= 0.98 && boosted_peak > after_peak);
+        radio::set_volume_pct(radio::DEFAULT_VOLUME_PCT);
         let bands = radio::spectrum();
         assert!(
             bands[5] > 100 && bands[5] >= bands[15],

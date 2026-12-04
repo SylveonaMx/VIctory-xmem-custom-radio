@@ -96,10 +96,10 @@ pub struct LibraryIndex {
     pub playlists: Vec<LibraryPlaylist>,
 }
 
-/// Default radio volume percentage (`75%` over `-25 dBFS` auto-leveled RMS).
-pub const DEFAULT_VOLUME_PCT: u32 = 75;
+/// Default radio volume percentage (`100%` over `-15 dBFS` auto-leveled RMS).
+pub const DEFAULT_VOLUME_PCT: u32 = 100;
 
-/// Player control command sent by the `F7` HUD / `F8` hotkey to `victory-hle`.
+/// Player control command sent by the `F7` HUD / `F8` hotkey / controller to `victory-hle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerAction {
     TogglePause,
@@ -110,6 +110,20 @@ pub enum PlayerAction {
     ToggleVisualizer,
     PlayPlaylistTrack { playlist_id: String, track_idx: usize },
     ReloadLibrary,
+}
+
+/// UI navigation command pushed from physical controllers (`gameinput`) to `victory-gpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerUiCommand {
+    ToggleOpen,
+    Close,
+    Up,
+    Down,
+    Left,
+    Right,
+    Activate,
+    Back,
+    BackOrClose,
 }
 
 /// Live player UI state displayed by `victory-gpu`'s `F7` Music Player drawer.
@@ -159,12 +173,62 @@ static TRACK: Mutex<TrackState> = Mutex::new(TrackState {
 });
 
 static PLAYER_SEQ: AtomicU64 = AtomicU64::new(1);
+static PLAYER_OPEN: AtomicBool = AtomicBool::new(false);
+static HAS_UI_COMMANDS: AtomicBool = AtomicBool::new(false);
+static RADIO_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
+static PAD_CONTROLS_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
 static PLAYER_STATUS: Mutex<Option<PlayerStatus>> = Mutex::new(None);
 static ACTIONS: Mutex<VecDeque<PlayerAction>> = Mutex::new(VecDeque::new());
+static UI_COMMANDS: Mutex<VecDeque<PlayerUiCommand>> = Mutex::new(VecDeque::new());
 static VOLUME_PCT: OnceLock<AtomicU32> = OnceLock::new();
 static VIS_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
 static SPECTRUM_LO: AtomicU64 = AtomicU64::new(0);
 static SPECTRUM_HI: AtomicU64 = AtomicU64::new(0);
+
+fn radio_env_enabled() -> bool {
+    *RADIO_ENV_ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_CUSTOM_RADIO").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+fn parse_pad_setting(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "0" | "off" | "false" => Some(false),
+        _ => Some(true),
+    }
+}
+
+fn pad_cell() -> &'static AtomicBool {
+    PAD_CONTROLS_ENABLED.get_or_init(|| {
+        let initial = std::env::var("VICTORY_CUSTOM_RADIO_PAD")
+            .ok()
+            .and_then(|v| parse_pad_setting(&v))
+            .unwrap_or_else(radio_env_enabled);
+        AtomicBool::new(initial)
+    })
+}
+
+/// Returns `true` when non-interfering controller radio shortcuts/UI are enabled.
+pub fn pad_controls_enabled() -> bool {
+    pad_cell().load(Ordering::Relaxed)
+}
+
+/// Applies `VICTORY_CUSTOM_RADIO_PAD` live from the `F1` menu.
+pub fn set_pad_controls_str(raw: &str) {
+    let enabled = parse_pad_setting(raw).unwrap_or_else(radio_env_enabled);
+    pad_cell().store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether the `F7` Music Player overlay is currently open.
+pub fn is_player_open() -> bool {
+    PLAYER_OPEN.load(Ordering::Relaxed)
+}
+
+/// Publishes whether the `F7` Music Player overlay is open (`victory-gpu`).
+pub fn set_player_open(open: bool) {
+    PLAYER_OPEN.store(open, Ordering::Relaxed);
+}
 
 fn volume_cell() -> &'static AtomicU32 {
     VOLUME_PCT.get_or_init(|| {
@@ -403,7 +467,7 @@ pub fn current_visible() -> Option<NowPlaying> {
     })
 }
 
-/// Enqueues a playback control action from the HUD / hotkeys.
+/// Enqueues a playback control action from the HUD / hotkeys / controller.
 pub fn push_action(action: PlayerAction) {
     let mut q = ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() < 32 {
@@ -414,6 +478,24 @@ pub fn push_action(action: PlayerAction) {
 /// Drains pending playback actions inside `custom_radio`.
 pub fn pop_actions() -> Vec<PlayerAction> {
     let mut q = ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    q.drain(..).collect()
+}
+
+/// Enqueues a Music Player UI navigation command from `gameinput`.
+pub fn push_ui_command(cmd: PlayerUiCommand) {
+    let mut q = UI_COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 32 {
+        q.push_back(cmd);
+        HAS_UI_COMMANDS.store(true, Ordering::Release);
+    }
+}
+
+/// Drains pending UI navigation commands inside `victory-gpu` (zero locks when empty).
+pub fn pop_ui_commands() -> Vec<PlayerUiCommand> {
+    if !HAS_UI_COMMANDS.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    let mut q = UI_COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
     q.drain(..).collect()
 }
 
@@ -553,7 +635,7 @@ local_path = "cache/tr_42.opus"
     fn packs_spectrum_clamps_volume_and_toggles_visualizer() {
         let _g = TEST_LOCK.lock().unwrap();
         set_volume_pct(DEFAULT_VOLUME_PCT);
-        assert_eq!(adjust_volume(50), 125);
+        assert_eq!(adjust_volume(50), 150);
         assert_eq!(adjust_volume(1000), 200);
         assert_eq!(adjust_volume(-1000), 0);
         set_volume_pct(DEFAULT_VOLUME_PCT);
@@ -570,5 +652,19 @@ local_path = "cache/tr_42.opus"
         set_visualizer_str("1");
         mark_inactive();
         assert_eq!(spectrum(), [0; 16]);
+
+        set_player_open(true);
+        assert!(is_player_open());
+        set_player_open(false);
+        assert!(!is_player_open());
+
+        assert!(pop_ui_commands().is_empty());
+        push_ui_command(PlayerUiCommand::ToggleOpen);
+        push_ui_command(PlayerUiCommand::Down);
+        assert_eq!(
+            pop_ui_commands(),
+            vec![PlayerUiCommand::ToggleOpen, PlayerUiCommand::Down]
+        );
+        assert!(pop_ui_commands().is_empty());
     }
 }

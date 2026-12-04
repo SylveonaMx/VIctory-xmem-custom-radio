@@ -124,11 +124,13 @@ every stereo `ADAT` stream at once using your first station.
 
 ## 2. Custom UI, in-game player & live visualizer
 
-VIctory renders an in-game Symfonium-style **Music Player (`F7`)**, an
-active-only **Now Playing (`F4`)** overlay box, a **16-band Goertzel spectrum
-visualizer**, and **RMS auto-leveling** (`~-26 dBFS` radio headroom + live
-`Radio Volume` slider from `0%` to `200%`, default `75%`) so custom music sits
-naturally underneath engine, dialogue, and game audio.
+VIctory renders an in-game Symfonium-style **Music Player (`F7` / `View+Y`)**,
+an active-only **Now Playing (`F4`)** overlay box, a **16-band Goertzel
+spectrum visualizer**, **RMS auto-leveling with soft limiting** (`-15 dBFS`
+radio headroom + live `Radio Volume` slider `0%`–`200%`, default `100%`), and
+**non-interfering controller shortcuts & navigation** so your music punches
+cleanly over car engines and you never have to reach for a keyboard while
+playing.
 
 ### Option 1: Navidrome / self-hosted music (`OpenSubsonic`, recommended)
 
@@ -200,7 +202,7 @@ are converted/resampled on the fly.
    then run `./run.sh play`. `tools/custom-radio.sh import` automatically sets
    `VICTORY_CUSTOM_RADIO=1` in `run.conf`.
 
-### In-game player (`F7` / `F8`), "Now Playing" (`F4`) & visualizer
+### In-game player (`F7` / `F8`), "Now Playing" (`F4`), visualizer & controller
 
 The game's built-in radio wheel continues to show the original slot's encrypted
 internal metadata. While a mapped custom radio station is actively streaming,
@@ -217,15 +219,39 @@ you leave the vehicle, pause, or switch back to a vanilla station):
   without opening the player UI.
 - **`F4`**: Toggle the **Now Playing** box (with live 16-band spectrum bars) on
   or off anytime.
+
+#### Controller support (zero gameplay interference)
+
+Works with Xbox controllers (`View`) and PlayStation DualSense / DualShock 4
+(`Share`/`Create` or `Touchpad Click`):
+
+- **While playing / driving (player closed):** `gameinput` holds `View` briefly
+  (220 ms) so normal quick taps still switch GTA cameras and long holds still
+  open GTA's Interaction Menu—while pressing a chord masks `View` and the chord
+  button from GTA **and leaves sticks/triggers untouched**, so steering and
+  throttle never drop:
+  - **`View + Y`** or **`View + D-Pad Down`**: Open / close Music Player
+  - **`View + RB`** or **`View + D-Pad Right`**: Next track (no UI needed)
+  - **`View + LB`** or **`View + D-Pad Left`**: Previous track (no UI needed)
+  - **`View + X`**: Play / Pause
+  - **`View + D-Pad Up`**: Toggle Now Playing HUD (`F4`)
+- **Inside Music Player (open):** All gamepad buttons, sticks, and triggers are
+  safely masked from GTA (even holding the closing button until you let go, so
+  you never exit a car, open the phone, or change camera):
+  - **`D-Pad` / `Left Stick` Up/Down**: Scroll rows (`Left/Right` adjusts volume `±5%` or toggles options)
+  - **`A` (`Cross`)**: Play / open playlist / toggle
+  - **`B` (`Circle`)**: Back to playlists (or close from root); **`Start` (`Options`)**: always close
+  - **`LB` / `RB`**: Prev / Next track   |   **`X`**: Play / Pause   |   **`Y`**: Shuffle
+
 - **`VICTORY_CUSTOM_RADIO_HUD`**: Configure in `run.conf` or `F1` (`Misc -> Custom radio now playing`):
   - `1` (default): stays visible while custom radio audio is actively playing.
   - `toast`: pops up for 6 seconds whenever you tune onto the station or a new track starts.
   - `0`: disabled.
 - Reads `TITLE` and `ARTIST` metadata from Ogg `.opus` `OpusTags` when present,
   or falls back to a cleaned filename.
-- Configure `VICTORY_CUSTOM_RADIO_VOLUME=75` (`0`–`200`) and
-  `VICTORY_CUSTOM_RADIO_VIS=1` (`1`/`0`) in `run.conf` or adjust both live inside
-  `F7` / `F1`.
+- Configure `VICTORY_CUSTOM_RADIO_VOLUME=100` (`0`–`200`),
+  `VICTORY_CUSTOM_RADIO_VIS=1` (`1`/`0`), and `VICTORY_CUSTOM_RADIO_PAD=1`
+  (`1`/`0`) in `run.conf` or adjust live inside `F7` / `F1`.
 
 ## Changing radio station icons / artwork
 
@@ -242,8 +268,9 @@ matching GPU/tiled surface.
 |---|---|
 | `VICTORY_CUSTOM_RADIO=1` | Enables custom radio stream matching and replacement |
 | `VICTORY_CUSTOM_RADIO_HUD=1\|toast\|0` | Controls the live Now Playing overlay (`F4` toggles in-game) |
-| `VICTORY_CUSTOM_RADIO_VOLUME=75` | Radio volume % over `-26 dBFS` auto-leveled headroom (`0`–`200`, live in `F7`) |
+| `VICTORY_CUSTOM_RADIO_VOLUME=100` | Radio volume % over `-15 dBFS` auto-leveled headroom with soft limiter (`0`–`200`, live in `F7`) |
 | `VICTORY_CUSTOM_RADIO_VIS=1\|0` | Toggles the 16-band live spectrum visualizer in `F4` / `F7` |
+| `VICTORY_CUSTOM_RADIO_PAD=1\|0` | Toggles non-interfering controller shortcuts & `F7` controller navigation (`View+...`) |
 | `VICTORY_CUSTOM_RADIO_DIR=<path>` | Uses `<path>` instead of `local/custom_radio/` |
 | `VICTORY_CUSTOM_RADIO_ALL=1` | Overrides every stereo `ADAT` stream using the first station |
 | `VICTORY_RADIO_PROBE=1` | Diagnostic logging for DirectStorage `audio.rpf` reads, XMA, and XAPU streams |

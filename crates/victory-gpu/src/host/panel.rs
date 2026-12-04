@@ -415,8 +415,8 @@ impl PlayerUi {
     }
 
     fn back(&mut self) -> bool {
-        if self.open_playlist.take().is_some() {
-            self.selected = PLAYER_ACTIONS;
+        if let Some(pl_idx) = self.open_playlist.take() {
+            self.selected = PLAYER_ACTIONS + pl_idx;
             self.clamp_selected();
             return true;
         }
@@ -511,6 +511,83 @@ fn player_open() -> bool {
         .is_some()
 }
 
+fn apply_ui_command(guard: &mut Option<PlayerUi>, cmd: radio::PlayerUiCommand) -> bool {
+    let changed = match cmd {
+        radio::PlayerUiCommand::ToggleOpen => {
+            *guard = if guard.is_some() {
+                None
+            } else {
+                Some(PlayerUi::open())
+            };
+            true
+        }
+        radio::PlayerUiCommand::Close => guard.take().is_some(),
+        radio::PlayerUiCommand::BackOrClose => {
+            if let Some(ui) = guard.as_mut() {
+                if !ui.back() {
+                    *guard = None;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        radio::PlayerUiCommand::Up => {
+            if let Some(ui) = guard.as_mut() {
+                ui.up();
+                true
+            } else {
+                false
+            }
+        }
+        radio::PlayerUiCommand::Down => {
+            if let Some(ui) = guard.as_mut() {
+                ui.down();
+                true
+            } else {
+                false
+            }
+        }
+        radio::PlayerUiCommand::Left => {
+            if let Some(ui) = guard.as_mut() {
+                if !ui.adjust(-1) {
+                    ui.back();
+                }
+                true
+            } else {
+                false
+            }
+        }
+        radio::PlayerUiCommand::Right => {
+            if let Some(ui) = guard.as_mut() {
+                if !ui.adjust(1) {
+                    ui.activate();
+                }
+                true
+            } else {
+                false
+            }
+        }
+        radio::PlayerUiCommand::Back => {
+            if let Some(ui) = guard.as_mut() {
+                ui.back()
+            } else {
+                false
+            }
+        }
+        radio::PlayerUiCommand::Activate => {
+            if let Some(ui) = guard.as_mut() {
+                ui.activate();
+                true
+            } else {
+                false
+            }
+        }
+    };
+    radio::set_player_open(guard.is_some());
+    changed
+}
+
 #[derive(Default)]
 struct PlayerKeys {
     held: u16,
@@ -520,6 +597,7 @@ impl PlayerKeys {
     fn poll(&mut self) {
         if !foreground_is_ours() {
             self.held = 0;
+            let _ = radio::pop_ui_commands();
             return;
         }
         const KEYS: [u16; 9] = [
@@ -533,9 +611,6 @@ impl PlayerKeys {
         }
         let pressed = held & !self.held;
         self.held = held;
-        if pressed == 0 {
-            return;
-        }
 
         // F8 always skips tracks immediately (Shift+F8 goes previous), even when closed.
         if pressed & (1 << 1) != 0 {
@@ -546,46 +621,39 @@ impl PlayerKeys {
             }
         }
 
+        let pad_cmds = radio::pop_ui_commands();
         if menu_open() {
+            return;
+        }
+        if pressed == 0 && pad_cmds.is_empty() {
             return;
         }
 
         let mut guard = PLAYER_UI.lock().unwrap_or_else(|e| e.into_inner());
-        let open = guard.is_some();
-        let f7 = pressed & (1 << 0) != 0;
-        let esc = pressed & (1 << 2) != 0;
-
-        if f7 {
-            *guard = if open { None } else { Some(PlayerUi::open()) };
-            PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
-            return;
+        let mut changed = false;
+        for cmd in pad_cmds {
+            changed |= apply_ui_command(&mut guard, cmd);
         }
-        let Some(ui) = guard.as_mut() else {
-            return;
-        };
-        if esc {
-            *guard = None;
-            PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
-            return;
-        }
-        if pressed & (1 << 3) != 0 {
-            ui.up();
+        if pressed & (1 << 0) != 0 {
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::ToggleOpen);
+        } else if pressed & (1 << 2) != 0 {
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Close);
+        } else if pressed & (1 << 3) != 0 {
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Up);
         } else if pressed & (1 << 4) != 0 {
-            ui.down();
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Down);
         } else if pressed & (1 << 5) != 0 {
-            if !ui.adjust(-1) {
-                ui.back();
-            }
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Left);
         } else if pressed & (1 << 8) != 0 {
-            ui.back();
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Back);
         } else if pressed & (1 << 6) != 0 {
-            if !ui.adjust(1) {
-                ui.activate();
-            }
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Right);
         } else if pressed & (1 << 7) != 0 {
-            ui.activate();
+            changed |= apply_ui_command(&mut guard, radio::PlayerUiCommand::Activate);
         }
-        PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
+        if changed {
+            PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -653,6 +721,7 @@ impl MenuKeys {
         if toggled {
             if !open {
                 *PLAYER_UI.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                radio::set_player_open(false);
             }
             menu::set_open(!open);
         }
@@ -697,6 +766,7 @@ impl MenuKeys {
                         "VICTORY_CUSTOM_RADIO_HUD" => radio::set_hud_mode_str(eff),
                         "VICTORY_CUSTOM_RADIO_VOLUME" => radio::set_volume_str(eff),
                         "VICTORY_CUSTOM_RADIO_VIS" => radio::set_visualizer_str(eff),
+                        "VICTORY_CUSTOM_RADIO_PAD" => radio::set_pad_controls_str(eff),
                         _ => {}
                     }
                 }
@@ -2137,7 +2207,7 @@ impl GdiSurface {
             9,
             fy + 10,
             wide - 18,
-            "Up/Down select   Enter/Right play or open   Left/Back return   F8 skip   F7/Esc close",
+            "D-Pad/Arrows move   A/Enter play   Left/Right vol   B/Esc back/close   View+RB skip",
             COL_DIM,
         );
     }
@@ -3234,7 +3304,16 @@ local_path = "cache/tr_1.opus"
         ));
         assert!(ui.back());
         assert_eq!(ui.open_playlist, None);
+        assert_eq!(ui.selected, PLAYER_ACTIONS);
         ui.selected = 4;
         assert!(ui.adjust(1));
+
+        // Verify shared controller/keyboard UI state machine & BackOrClose sync.
+        let mut guard: Option<PlayerUi> = Some(ui);
+        radio::set_player_open(true);
+        assert!(apply_ui_command(&mut guard, radio::PlayerUiCommand::Down));
+        assert!(apply_ui_command(&mut guard, radio::PlayerUiCommand::BackOrClose));
+        assert!(guard.is_none());
+        assert!(!radio::is_player_open());
     }
 }

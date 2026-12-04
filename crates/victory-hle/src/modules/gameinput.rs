@@ -22,6 +22,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+mod pad_radio;
 
 #[cfg(windows)]
 pub(super) mod mouse;
@@ -789,6 +790,8 @@ pub(crate) struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// Non-interfering controller filter & player UI dispatcher.
+    pad_radio: Mutex<pad_radio::PadRadio>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -821,6 +824,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            pad_radio: Mutex::new(pad_radio::PadRadio::default()),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -867,7 +871,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (mut pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
@@ -875,6 +879,11 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active);
             (pads, keys, mouse)
         };
+        #[cfg(windows)]
+        let focused = host::focused();
+        #[cfg(not(windows))]
+        let focused = true;
+        lock(&self.pad_radio).process(&mut pads, focused);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
@@ -2173,7 +2182,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 
