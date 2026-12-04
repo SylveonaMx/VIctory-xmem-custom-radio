@@ -1,17 +1,134 @@
-# VIctory xmem
+# VIctory-xmem — Custom Radio Fork
+
+Custom radio fork of [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)
+([VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card), adding
+**non-destructive runtime custom radio stations** so you can swap out any in-game
+radio station for your own music playlists without modifying `audio.rpf` or
+including copyrighted game assets, keys, or audio in git.
+
+> This repository contains source code and tooling only. Supply your own
+> lawfully obtained copy of the game and your own audio tracks (local playlists,
+> `stations.toml`, `station-presets.toml`, and `run.conf` stay git-ignored under
+> `local/`).
+
+## Custom radio quick start
+
+### Prerequisites for custom radio
+
+- Standard [VIctory-xmem setup & build requirements](#build-and-update)
+- `ffmpeg` (built with `libopus`) and `python3` for batch conversion via
+  [tools/custom-radio.sh](tools/custom-radio.sh)
+
+```sh
+git clone https://github.com/SylveonaMx/VIctory-xmem-custom-radio.git
+cd VIctory-xmem-custom-radio
+./setup.sh          # or skip setup deps if Mesa/vkd3d/Wine are already ready
+./build.sh
+```
+
+### 1. Mass-import custom songs
+
+Point [tools/custom-radio.sh](tools/custom-radio.sh) at a folder of songs,
+individual audio files, or `.m3u` / `.m3u8` playlists. It parallel-converts
+everything to compact 48 kHz stereo Ogg `.opus` tracks (or uncompressed `.wav`
+with `--format wav`), generates `local/custom_radio/stations.toml`, and sets
+`VICTORY_CUSTOM_RADIO=1` in `run.conf`:
+
+```sh
+# Import an entire music folder recursively, shuffle tracks, and normalize volume:
+./tools/custom-radio.sh import ~/Music/MyStation --shuffle --normalize
+
+# Or combine albums, single tracks, and playlists into one custom station:
+./tools/custom-radio.sh import ~/Music/track1.mp3 ~/Music/Album ~/Playlists/drive.m3u \
+  --station custom_1 --shuffle --normalize
+```
+
+Supported input formats include `.mp3`, `.flac`, `.ogg`, `.opus`, `.m4a`,
+`.aac`, `.wav`, `.wma`, `.aiff`, `.aif`, `.webm`, `.alac`, `.mka`, `.wv`, `.ape`,
+and `.m3u` / `.m3u8`. Pass `--clear` when replacing all tracks in an existing
+station folder instead of appending. Converted tracks land under
+`local/custom_radio/<station>/` alongside `local/custom_radio/stations.toml`.
+
+### 2. Pick which radio station to swap out
+
+Inside `audio.rpf`, each audio container (`ADAT`) stores a 32-bit hex ID
+(`0x........` at `+0x1c`) rather than plaintext radio names—the station title
+tables live inside encrypted `RPF9` archives. To avoid bundling decryption keys
+or extracted game tables, this fork identifies active radio `ADAT` streams live
+when you tune them:
+
+#### Option A: Swap the one station you dislike (keep the rest vanilla)
+
+1. Import your tracks first (with no `--adat` bound yet, every in-game station
+   stays vanilla while `custom_radio` logs active `ADAT` IDs).
+2. Run `./run.sh play`, enter a vehicle, switch to **only the radio station you
+   want to replace**, listen for 3–5 seconds, then exit.
+3. Scan `local/run/last.log` for stereo `ADAT` streams (`blocks >= 3` filters
+   for full radio broadcasts instead of short 1–2 block ambient/SFX loops):
+   ```sh
+   ./tools/custom-radio.sh scan
+   ```
+4. Bind that `ADAT` ID to your custom playlist (use `--last` right after tuning
+   it, or pass the explicit `0x...` ID from `scan`):
+   ```sh
+   ./tools/custom-radio.sh bind custom_1 --last --shuffle
+   # or: ./tools/custom-radio.sh bind custom_1 0xc8402a6b --replace --shuffle
+   ```
+   To stop overriding an extra station ID later, remove it with:
+   ```sh
+   ./tools/custom-radio.sh unbind custom_1 0xa2077124
+   ```
+
+#### Option B: Label stations by name & use presets
+
+Initialize `local/custom_radio/station-presets.toml` with unmapped slots for
+the game's stations, then tag `ADAT` IDs live while flipping channels in-game:
+
+```sh
+./tools/custom-radio.sh presets init
+./tools/custom-radio.sh calibrate
+```
+
+Once labeled (or saved with `presets save custom_1 --as "Station Name"`), you
+can mass-import straight onto a named preset or export/share your ID-only map
+(no audio or keys):
+
+```sh
+./tools/custom-radio.sh import ~/Music/Rock --preset "V-Rock" --shuffle
+./tools/custom-radio.sh presets export my-station-map.toml
+./tools/custom-radio.sh presets import community-station-map.toml
+```
+
+#### Option C: Multiple custom stations (or override all stereo stations)
+
+- Pass different `--station <name>` values (`--station synthwave`,
+  `--station rock_fm`) and bind each to a different station `ADAT` ID in
+  `local/custom_radio/stations.toml`.
+- To override every stereo `ADAT` stream at once with your first playlist, pass
+  `--all` on `import` or launch with `VICTORY_CUSTOM_RADIO_ALL=1`.
+
+### 3. How it works & current limitations
+
+- **Audio pipeline ([custom_radio.rs](crates/victory-hle/src/modules/custom_radio.rs)):**
+  Records `audio.rpf` DirectStorage `ADAT` reads in [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs),
+  matches newly activated stereo `xapu.dll` Opus packets in [apu.rs](crates/victory-hle/src/modules/apu.rs)
+  back to their `ADAT` ID, and streams 48 kHz stereo `f32` PCM from local
+  `.opus` (decoded with `opus-pure`) or `.wav` tracks. `audio.rpf` stays untouched.
+- **Radio wheel icons / station artwork:** Replacing station artwork is **not
+  implemented yet**—icons are loaded from UI texture archives (`ttdb_ui.ttpf` /
+  `textures.rpf`) using Xbox tiled GPU layouts and BCPack compression.
+- **Full guide:** See [docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md) for all CLI
+  flags, `stations.toml` syntax, environment toggles (`VICTORY_CUSTOM_RADIO`,
+  `VICTORY_CUSTOM_RADIO_DIR`, `VICTORY_CUSTOM_RADIO_ALL`), and diagnostic logging
+  (`VICTORY_RADIO_PROBE=1`).
+
+---
+
+## Upstream VIctory-xmem quick start
 
 [VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
 A patched RADV maps the title's memory straight into the GPU, the way the
 console shares it, so nothing is copied back and forth every frame.
-
-This repository contains source code only. Use only a lawfully obtained copy of
-the game; the project does not help obtain it and does not support unlawfully
-obtained copies.
-
-**Status:** VIctory xmem is maintained. A rewrite is being developed in a
-separate private repository.
-
-## Quick start
 
 ```sh
 ./setup.sh
@@ -215,32 +332,7 @@ comparison are documented in
 [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
 
 `tools/session-fps.sh [log] [min-draws]` summarizes in-world `stats: frame`
-samples.
-
-## Custom radio
-
-Replace in-game radio stations with your own non-DMCA `.opus` or `.wav`
-playlists at runtime (`VICTORY_CUSTOM_RADIO=1`) without modifying `audio.rpf` or
-including copyrighted game files, keys, or audio in git.
-
-At runtime, `victory-hle` tracks uncompressed stereo `ADAT` reads from
-`audio.rpf` via DirectStorage, matches `xapu.dll` 48 kHz stereo Opus stream
-activations to their `ADAT` ID (`+0x1c`), and substitutes decoded 48 kHz stereo
-`f32` PCM from `local/custom_radio/`.
-
-```sh
-# Mass-import music files, folders, or .m3u/.m3u8 playlists into 48 kHz .opus:
-./tools/custom-radio.sh import ~/Music/MyPlaylist --station custom_1 --shuffle --normalize
-
-# Scan local/run/last.log for detected station ADAT IDs and bind one to replace:
-./tools/custom-radio.sh scan
-./tools/custom-radio.sh bind custom_1 --last --shuffle
-```
-
-All user audio, station mappings (`local/custom_radio/stations.toml`,
-`local/custom_radio/station-presets.toml`), and `run.conf` remain git-ignored.
-See [docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md) for station calibration,
-preset sharing, and build/publishing checks.
+samples. For custom radio details, see [docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md).
 
 ## Troubleshooting: Wine crashes and freezes
 
