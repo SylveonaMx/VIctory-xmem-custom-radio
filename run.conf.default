@@ -378,7 +378,7 @@ VICTORY_CUSTOM_RADIO=
 VICTORY_CUSTOM_RADIO_HUD=
 
 # Custom radio output volume percentage (auto-leveled over -15 dBFS headroom so tracks
-# punch cleanly over vehicle engines without overpowering dialogue; live in F7 / View+Y).
+# punch cleanly over vehicle engines without overpowering dialogue; live in F7 / View+Down).
 # choices: 25|50|75|100|125|150|175|200
 # label: Custom radio volume (%)
 VICTORY_CUSTOM_RADIO_VOLUME=100
@@ -387,8 +387,8 @@ VICTORY_CUSTOM_RADIO_VOLUME=100
 # label: Custom radio visualizer
 VICTORY_CUSTOM_RADIO_VIS=
 
-# Non-interfering controller shortcuts & Music Player navigation (View+Y/Down opens player,
-# View+RB/LB or D-Pad Right/Left skips tracks without blocking driving; 0 turns off).
+# Non-interfering controller shortcuts & Music Player navigation (View+D-Pad Down opens player,
+# View+RB/LB or D-Pad Right/Left skips tracks without touching face buttons; 0 turns off).
 # label: Custom radio controller
 VICTORY_CUSTOM_RADIO_PAD=
 

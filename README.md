@@ -89,7 +89,7 @@ preset:
 
 ## 2. Custom UI, in-game player & live visualizer
 
-VIctory renders a built-in Symfonium-style **Music Player (`F7` / `View+Y`)**,
+VIctory renders a built-in Symfonium-style **Music Player (`F7` / `View + D-Pad Down`)**,
 an active-only **Now Playing (`F4`)** box, a **16-band live spectrum
 visualizer**, **auto-leveled volume scaling** (`-15 dBFS` headroom + soft-knee
 limiter + live volume slider so songs sit clearly above car engines without
@@ -97,10 +97,10 @@ overpowering dialogue), and **zero-interference controller controls**:
 
 | Keyboard / Controller | Action |
 |---|---|
-| **`F7`** / **`View + Y`** (or **`View + D-Pad Down`**) | Open/close the **Music Player** overlay (`View` = Xbox View / PS Share or Touchpad click; normal camera tap & hold-View menu still work cleanly) |
+| **`F7`** / **`View + D-Pad Down`** | Open/close the **Music Player** overlay (`View` = Xbox View / PS Share or Touchpad click; leaves face buttons `A`/`B`/`X`/`Y`, sticks, and triggers completely untouched in gameplay) |
 | **Inside Player (controller)** | **`D-Pad` / `L-Stick`**: Move / Vol (`±5%`)   •   **`A`**: Play/Open   •   **`B`**: Back/Close   •   **`Start`**: Close   •   **`X`**: Pause   •   **`Y`**: Shuffle   •   **`LB`/`RB`**: Prev/Next *(game inputs fully suppressed while open)* |
-| **`F8`** / **`Shift+F8`** · **`View + RB`** / **`View + LB`** *(or **`View + D-Pad Right/Left`**)* | Skip **Next** / **Previous** track even while driving (keeps steering & throttle untouched, zero leaked car/headlight buttons) |
-| **`F4`** · **`View + D-Pad Up`** *(and **`View + X`** for Pause)* | Toggle the **Now Playing** box + 16-band spectrum bars (appears **only** while tuned to a custom radio station) |
+| **`F8`** / **`Shift+F8`** · **`View + RB`** / **`View + LB`** *(or **`View + D-Pad Right/Left`**)* | Skip **Next** / **Previous** track even while driving (keeps steering, throttle, and face buttons untouched) |
+| **`F4`** · **`View + D-Pad Up`** | Toggle the **Now Playing** box + 16-band spectrum bars (appears **only** while tuned to a custom radio station) |
 | `VICTORY_CUSTOM_RADIO_HUD` | `1` (while tuned, default), `toast` (6 s on tune/track change), or `0` (also live in `F1` menu) |
 | `VICTORY_CUSTOM_RADIO_VOLUME` | Default `100` (`%` over `-15 dBFS` headroom with soft limiter, `0`–`200`, live in `F7` / `F1`) |
 | `VICTORY_CUSTOM_RADIO_VIS` | `1` (on, default) or `0` (off) for the 16-band spectrum bars |

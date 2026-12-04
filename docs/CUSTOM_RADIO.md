@@ -124,7 +124,7 @@ every stereo `ADAT` stream at once using your first station.
 
 ## 2. Custom UI, in-game player & live visualizer
 
-VIctory renders an in-game Symfonium-style **Music Player (`F7` / `View+Y`)**,
+VIctory renders an in-game Symfonium-style **Music Player (`F7` / `View + D-Pad Down`)**,
 an active-only **Now Playing (`F4`)** overlay box, a **16-band Goertzel
 spectrum visualizer**, **RMS auto-leveling with soft limiting** (`-15 dBFS`
 radio headroom + live `Radio Volume` slider `0%`–`200%`, default `100%`), and
@@ -226,14 +226,14 @@ Works with Xbox controllers (`View`) and PlayStation DualSense / DualShock 4
 (`Share`/`Create` or `Touchpad Click`):
 
 - **While playing / driving (player closed):** `gameinput` holds `View` briefly
-  (220 ms) so normal quick taps still switch GTA cameras and long holds still
+  (180 ms) so normal quick taps still switch GTA cameras and long holds still
   open GTA's Interaction Menu—while pressing a chord masks `View` and the chord
-  button from GTA **and leaves sticks/triggers untouched**, so steering and
-  throttle never drop:
-  - **`View + Y`** or **`View + D-Pad Down`**: Open / close Music Player
+  button from GTA **and leaves all face buttons (`A`/`B`/`X`/`Y`), sticks, and
+  triggers untouched**, so safe prompts (`Hold Y`), entering cars, steering, and
+  throttle never conflict:
+  - **`View + D-Pad Down`**: Open / close Music Player (row 0 toggles Play/Pause)
   - **`View + RB`** or **`View + D-Pad Right`**: Next track (no UI needed)
   - **`View + LB`** or **`View + D-Pad Left`**: Previous track (no UI needed)
-  - **`View + X`**: Play / Pause
   - **`View + D-Pad Up`**: Toggle Now Playing HUD (`F4`)
 - **Inside Music Player (open):** All gamepad buttons, sticks, and triggers are
   safely masked from GTA (even holding the closing button until you let go, so

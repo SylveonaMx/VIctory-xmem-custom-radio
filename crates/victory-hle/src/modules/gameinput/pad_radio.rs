@@ -14,16 +14,18 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, MENU, PADS, PadState, RIGHT, RIGHT_SHOULDER, UP, VIEW, X, Y,
 };
 
-const VIEW_HOLD_DELAY: Duration = Duration::from_millis(220);
+const VIEW_HOLD_DELAY: Duration = Duration::from_millis(180);
 const VIEW_TAP_PULSE: Duration = Duration::from_millis(48);
 const NAV_REPEAT_DELAY: Duration = Duration::from_millis(320);
 const NAV_REPEAT_RATE: Duration = Duration::from_millis(90);
 const OPEN_SYNC_GRACE: Duration = Duration::from_millis(160);
 const STICK_THRESHOLD: f32 = 0.55;
 
-/// Action buttons that form a non-interfering chord with `VIEW`. Sticks and
-/// analog triggers are deliberately excluded so driving/aiming never misfires.
-const CHORD_ACTIONS: u32 = UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER | X | Y;
+/// Action buttons that form a non-interfering chord with `VIEW`. Face buttons
+/// (`A`/`B`/`X`/`Y`), sticks, and analog triggers are deliberately excluded so
+/// gameplay hold/tap prompts (such as holding `Y` on safes or entering/exiting
+/// vehicles), driving, and aiming are never intercepted or delayed.
+const CHORD_ACTIONS: u32 = UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GateState {
@@ -202,7 +204,7 @@ impl PadRadio {
         now: Instant,
         sink: &mut impl FnMut(OutputEvent),
     ) {
-        if raw_buttons & VIEW != 0 && (raw_pressed & (Y | DOWN)) != 0 {
+        if raw_buttons & VIEW != 0 && raw_pressed & DOWN != 0 {
             self.pending_open = Some((false, now));
             sink(OutputEvent::Ui(PlayerUiCommand::Close));
             return;
@@ -325,15 +327,13 @@ impl PadRadio {
         sink: &mut impl FnMut(OutputEvent),
     ) {
         self.suppressed_buttons |= raw_buttons & (VIEW | CHORD_ACTIONS);
-        if raw_pressed & (Y | DOWN) != 0 {
+        if raw_pressed & DOWN != 0 {
             self.pending_open = Some((true, now));
             sink(OutputEvent::Ui(PlayerUiCommand::ToggleOpen));
         } else if raw_pressed & (RIGHT_SHOULDER | RIGHT) != 0 {
             sink(OutputEvent::Action(PlayerAction::Next));
         } else if raw_pressed & (LEFT_SHOULDER | LEFT) != 0 {
             sink(OutputEvent::Action(PlayerAction::Prev));
-        } else if raw_pressed & X != 0 {
-            sink(OutputEvent::Action(PlayerAction::TogglePause));
         } else if raw_pressed & UP != 0 {
             sink(OutputEvent::ToggleHud);
         }
@@ -464,9 +464,9 @@ mod tests {
         let t0 = Instant::now();
         let mut events = Vec::new();
 
-        // Open with View + Y.
+        // Open with View + D-Pad Down.
         let mut pads = make_pads(PadState {
-            buttons: VIEW | Y,
+            buttons: VIEW | DOWN,
             left_y: 0.9,
             right_trigger: 1.0,
             ..Default::default()
@@ -474,6 +474,10 @@ mod tests {
         pr.step_with(&mut pads, false, t0, |e| events.push(e));
         assert_eq!(events, vec![OutputEvent::Ui(PlayerUiCommand::ToggleOpen)]);
         assert_eq!(pads[0].unwrap(), PadState::default());
+
+        // Release Down cleanly.
+        let mut pads = make_pads(PadState::default());
+        pr.step_with(&mut pads, true, t0 + Duration::from_millis(16), |e| events.push(e));
 
         // Next frame GPU has opened player: stick down scrolls, all game axes suppressed!
         let mut pads = make_pads(PadState {
@@ -496,5 +500,36 @@ mod tests {
         let mut pads = make_pads(PadState { buttons: B, ..Default::default() });
         pr.step_with(&mut pads, false, t0 + Duration::from_millis(88), |e| events.push(e));
         assert_eq!(pads[0].unwrap().buttons, 0);
+    }
+
+    #[test]
+    fn holding_y_passes_through_uninterrupted_even_with_view_tapped() {
+        let mut pr = PadRadio::default();
+        let t0 = Instant::now();
+        let mut events = Vec::new();
+
+        // Hold Y continuously across 600ms (safe crack / vehicle exit) -> zero dropouts.
+        for ms in (0..=600).step_by(8) {
+            let mut pads = make_pads(PadState { buttons: Y, ..Default::default() });
+            pr.step_with(&mut pads, false, t0 + Duration::from_millis(ms), |e| events.push(e));
+            assert_eq!(pads[0].unwrap().buttons, Y);
+        }
+        assert!(events.is_empty());
+
+        // Even if View is pressed together with Y while closed, neither triggers a
+        // player chord nor drops Y hold; same if View is tapped right before Y.
+        let mut pads = make_pads(PadState { buttons: VIEW | Y, ..Default::default() });
+        pr.step_with(&mut pads, false, t0 + Duration::from_millis(616), |e| events.push(e));
+        assert_eq!(pads[0].unwrap().buttons & Y, Y);
+        assert!(events.is_empty());
+
+        let mut pads = make_pads(PadState::default());
+        pr.step_with(&mut pads, false, t0 + Duration::from_millis(650), |e| events.push(e));
+        let mut pads = make_pads(PadState { buttons: VIEW, ..Default::default() });
+        pr.step_with(&mut pads, false, t0 + Duration::from_millis(670), |e| events.push(e));
+        let mut pads = make_pads(PadState { buttons: VIEW | Y, ..Default::default() });
+        pr.step_with(&mut pads, false, t0 + Duration::from_millis(710), |e| events.push(e));
+        assert_eq!(pads[0].unwrap().buttons & Y, Y);
+        assert!(events.is_empty());
     }
 }
