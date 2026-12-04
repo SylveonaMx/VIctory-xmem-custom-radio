@@ -16,6 +16,7 @@ PROFILE=diag ./build.sh
 | `VICTORY_SHADER_OPT=63` or `191` | `63`: default shader optimization passes. `191`: adds the experimental pass |
 | `VICTORY_NATIVE_GRAPHICS=1` | Native pipeline variants |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | Frame-generation overlay bits, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (proxy only) |
+| `VICTORY_RADIO_PROBE=1` | Logs `audio.rpf` `ADAT` DirectStorage reads, `xapu.dll` Opus activations, and `acphal.dll` XMA enables ([Custom radio](CUSTOM_RADIO.md)) |
 
 ### Performance analysis
 

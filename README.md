@@ -130,6 +130,7 @@ existing `local/menu.conf` is migrated once, with a backup at
 | `VICTORY_DUALSENSE` | unset | `1`: DualSense light bar, triggers and haptics |
 | `VICTORY_DUALSHOCK` | unset | `1`: DualShock 4 light bar only |
 | `VICTORY_WARM` | unset | `0`: no pipeline preparation |
+| `VICTORY_CUSTOM_RADIO` | unset | `1`: replaces mapped in-game radio `ADAT` streams with local `.opus`/`.wav` playlists ([docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md)) |
 | `KEEP_FREE` | `8192` | MiB of RAM left to the system; 2048 on hosts with 18 GiB or less |
 
 The full reference, including ranges, defaults and diagnostics-only switches, is
@@ -215,6 +216,31 @@ comparison are documented in
 
 `tools/session-fps.sh [log] [min-draws]` summarizes in-world `stats: frame`
 samples.
+
+## Custom radio
+
+Replace in-game radio stations with your own non-DMCA `.opus` or `.wav`
+playlists at runtime (`VICTORY_CUSTOM_RADIO=1`) without modifying `audio.rpf` or
+including copyrighted game files, keys, or audio in git.
+
+At runtime, `victory-hle` tracks uncompressed stereo `ADAT` reads from
+`audio.rpf` via DirectStorage, matches `xapu.dll` 48 kHz stereo Opus stream
+activations to their `ADAT` ID (`+0x1c`), and substitutes decoded 48 kHz stereo
+`f32` PCM from `local/custom_radio/`.
+
+```sh
+# Mass-import music files, folders, or .m3u/.m3u8 playlists into 48 kHz .opus:
+./tools/custom-radio.sh import ~/Music/MyPlaylist --station custom_1 --shuffle --normalize
+
+# Scan local/run/last.log for detected station ADAT IDs and bind one to replace:
+./tools/custom-radio.sh scan
+./tools/custom-radio.sh bind custom_1 --last --shuffle
+```
+
+All user audio, station mappings (`local/custom_radio/stations.toml`,
+`local/custom_radio/station-presets.toml`), and `run.conf` remain git-ignored.
+See [docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md) for station calibration,
+preset sharing, and build/publishing checks.
 
 ## Troubleshooting: Wine crashes and freezes
 
