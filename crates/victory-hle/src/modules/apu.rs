@@ -356,6 +356,9 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
             };
         }
         DEACTIVATE => {
+            if matches!(custom[stream], StreamChoice::Custom(_)) {
+                super::custom_radio::note_stream_stopped(stream);
+            }
             if super::radio_probe::enabled() && decoder.is_some() {
                 let p = probe[stream];
                 tracing::info!(
@@ -372,6 +375,9 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
             custom[stream] = StreamChoice::Stock;
         }
         RESET => {
+            if matches!(custom[stream], StreamChoice::Custom(_)) {
+                super::custom_radio::note_stream_stopped(stream);
+            }
             if let Some(d) = decoder {
                 let _ = d.reset_state();
                 custom[stream] = if d.channels() == 2 && super::custom_radio::active() {

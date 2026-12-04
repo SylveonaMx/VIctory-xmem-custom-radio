@@ -114,13 +114,19 @@ can mass-import straight onto a named preset or export/share your ID-only map
   matches newly activated stereo `xapu.dll` Opus packets in [apu.rs](crates/victory-hle/src/modules/apu.rs)
   back to their `ADAT` ID, and streams 48 kHz stereo `f32` PCM from local
   `.opus` (decoded with `opus-pure`) or `.wav` tracks. `audio.rpf` stays untouched.
+- **Now Playing overlay ([panel.rs](crates/victory-gpu/src/host/panel.rs)):**
+  Because GTA's native radio wheel reads encrypted internal metadata, VIctory
+  displays a translucent **Now Playing** box (using `.opus` `OpusTags` or
+  cleaned track names) **only while your custom station is actively playing**.
+  Press **`F4`** in-game to toggle it, or choose `1` / `toast` (6 s popup) /
+  `0` via `VICTORY_CUSTOM_RADIO_HUD` in the `F1` menu.
 - **Radio wheel icons / station artwork:** Replacing station artwork is **not
   implemented yet**—icons are loaded from UI texture archives (`ttdb_ui.ttpf` /
   `textures.rpf`) using Xbox tiled GPU layouts and BCPack compression.
 - **Full guide:** See [docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md) for all CLI
   flags, `stations.toml` syntax, environment toggles (`VICTORY_CUSTOM_RADIO`,
-  `VICTORY_CUSTOM_RADIO_DIR`, `VICTORY_CUSTOM_RADIO_ALL`), and diagnostic logging
-  (`VICTORY_RADIO_PROBE=1`).
+  `VICTORY_CUSTOM_RADIO_HUD`, `VICTORY_CUSTOM_RADIO_DIR`,
+  `VICTORY_CUSTOM_RADIO_ALL`), and diagnostic logging (`VICTORY_RADIO_PROBE=1`).
 
 ---
 

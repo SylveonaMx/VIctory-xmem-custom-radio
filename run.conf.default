@@ -371,6 +371,12 @@ VICTORY_HAPTICS_GAIN_DB=8
 # label: Custom radio stations
 VICTORY_CUSTOM_RADIO=
 
+# Show an on-screen Now Playing box only while a custom radio station is playing
+# (1: while tuned, toast: 6 s on tune or track change, 0: off). F4 toggles it live.
+# choices: 1|toast|0
+# label: Custom radio now playing
+VICTORY_CUSTOM_RADIO_HUD=
+
 # No sound.
 # label: Mute sound
 MUTE=

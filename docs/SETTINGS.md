@@ -44,6 +44,7 @@ choices or the accepted range.
 | `VICTORY_HAPTICS_GAIN_DB` | `8` | 0, 4, 8, 12, 14 | DualSense haptics gain in dB |
 | `MUTE` | unset | 0, 1 | `1`: no sound |
 | `VICTORY_CUSTOM_RADIO` | unset | 0, 1 | Replaces mapped in-game radio ADAT streams with local playlists (see [Custom radio](CUSTOM_RADIO.md)) |
+| `VICTORY_CUSTOM_RADIO_HUD` | `1` | 1, toast, 0 | On-screen Now Playing box while tuned to a custom radio station (`F4` toggles in-game) |
 | `VICTORY_CUSTOM_RADIO_DIR` | unset | path | Custom radio directory override (default: `local/custom_radio`) |
 | `VICTORY_CUSTOM_RADIO_ALL` | unset | 0, 1 | Overrides every stereo ADAT stream with the first loaded station |
 

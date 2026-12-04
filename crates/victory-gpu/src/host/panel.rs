@@ -38,13 +38,14 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F10, VK_LEFT,
-    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F4, VK_F10,
+    VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
-use victory_core::menu;
+use victory_core::{menu, radio};
 
 const EVERY: Duration = Duration::from_millis(250);
 const GRAPH_BARS: usize = 110;
@@ -64,6 +65,9 @@ const FPS_SIZE: (u32, u32) = (150, 30);
 /// The first run's notice, a box at the bottom left.
 const MODE_NOTICE: u8 = 5;
 const NOTICE_SIZE: (u32, u32) = (360, 82);
+/// Custom radio Now Playing box shown while tuned to a mapped custom station.
+const MODE_RADIO: u8 = 6;
+const RADIO_SIZE: (u32, u32) = (360, 56);
 /// Width in units, and the most setting rows shown at once (more scroll).
 const MENU_WIDE: u32 = 660;
 const MENU_ROWS: usize = 22;
@@ -411,11 +415,13 @@ impl MenuKeys {
                 _ => edited = false,
             }
             if edited && pressed & 0b1100 == 0 {
-                if m.settings
-                    .get(m.selected)
-                    .is_some_and(|s| s.name == "VICTORY_PANEL")
-                {
-                    set_mode(mode_named(m.effective(m.selected).0));
+                if let Some(setting) = m.settings.get(m.selected) {
+                    let eff = m.effective(m.selected).0;
+                    match setting.name.as_str() {
+                        "VICTORY_PANEL" => set_mode(mode_named(eff)),
+                        "VICTORY_CUSTOM_RADIO_HUD" => radio::set_hud_mode_str(eff),
+                        _ => {}
+                    }
                 }
                 if let Some(path) = menu_file() {
                     if let Err(e) = m.save(&path) {
@@ -433,6 +439,7 @@ impl MenuKeys {
 #[derive(Default)]
 struct Hotkeys {
     f3: bool,
+    f4: bool,
     chorded: bool,
     held: u16,
 }
@@ -443,6 +450,13 @@ impl Hotkeys {
             *self = Hotkeys::default();
             return;
         }
+        let f4 = key_down(VK_F4);
+        if f4 && !self.f4 && !key_down(VK_MENU) {
+            let mode = radio::toggle_hud();
+            tracing::info!(?mode, "custom_radio: toggled Now Playing HUD (F4)");
+        }
+        self.f4 = f4;
+
         let f3 = key_down(VK_F3);
         let mut held = 0u16;
         for (i, &(vk, _)) in CHORDS.iter().enumerate() {
@@ -1610,6 +1624,28 @@ impl GdiSurface {
         }
     }
 
+    /// Custom radio track/station Now Playing popup box.
+    fn paint_radio(&self, info: &radio::NowPlaying) {
+        let wide = RADIO_SIZE.0 as i32;
+        self.fill_px(
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.w as i32,
+                bottom: self.h as i32,
+            },
+            COL_BG,
+        );
+        self.fill_rect(0, 0, wide, 2, COL_CYAN);
+        let room = wide - 18;
+        let head = format!("NOW PLAYING  |  {}", info.station);
+        self.text(self.font_reg, 9, 6, room, &head, COL_CYAN);
+        self.text(self.font_bold, 9, 21, room, &info.title, COL_TEXT);
+        if !info.artist.is_empty() {
+            self.text(self.font_reg, 9, 36, room, &info.artist, COL_DIM);
+        }
+    }
+
     /// The settings menu: a row for each setting (scrolling past
     /// `MENU_ROWS`), the selected one marked and described below, and how
     /// to use it in the footer.
@@ -1782,6 +1818,7 @@ impl GpuHud {
     fn new(host: &Host, format: DXGI_FORMAT, mode: u8, advance: i32) -> Option<Self> {
         let (wide, tall) = match mode {
             MODE_NOTICE => NOTICE_SIZE,
+            MODE_RADIO => RADIO_SIZE,
             MODE_COMPACT => COMPACT_SIZE,
             MODE_FPS => FPS_SIZE,
             MODE_MENU => menu_size(
@@ -2047,6 +2084,8 @@ pub(super) struct Panel {
     failed: Option<(DXGI_FORMAT, u8, i32)>,
     /// The first run's notice, and the second its text is of.
     notice: Option<(GpuHud, u64)>,
+    /// Custom radio Now Playing box, and the last rendered track sequence.
+    radio_hud: Option<(GpuHud, u64)>,
     keys: Hotkeys,
     menu_keys: MenuKeys,
 }
@@ -2073,6 +2112,7 @@ impl Panel {
             retired: Vec::new(),
             failed: None,
             notice: None,
+            radio_hud: None,
             keys: Hotkeys::default(),
             menu_keys: MenuKeys::default(),
         }
@@ -2242,6 +2282,55 @@ impl Panel {
     ) {
         self.draw_panel(host, list, back, size, frame, format);
         self.draw_notice(host, list, back, size, format);
+        self.draw_radio(host, list, back, size, format);
+    }
+
+    /// Shows the currently playing custom radio track while tuned in.
+    fn draw_radio(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        if menu_open() {
+            return;
+        }
+        let Some(info) = radio::current_visible() else {
+            return;
+        };
+        let advance = advance_for(height);
+        if self
+            .radio_hud
+            .as_ref()
+            .is_none_or(|(g, _)| (g.format, g.advance) != (format, advance))
+        {
+            if let Some((old, _)) = self.radio_hud.take() {
+                self.retired.push((old, 0));
+            }
+            self.radio_hud = GpuHud::new(host, format, MODE_RADIO, advance).map(|g| (g, 0));
+        }
+        let Some((gpu, shown_seq)) = &mut self.radio_hud else {
+            return;
+        };
+        if *shown_seq != info.seq || !gpu.initialized {
+            *shown_seq = info.seq;
+            gpu.gdi.paint_radio(&info);
+            gpu.upload();
+        }
+        let margin = (MARGIN * base_advance(height) + 3) / 6;
+        let draw_w = gpu.w.min(width.saturating_sub(margin as u32 * 2).max(1));
+        let draw_h = gpu.h.min(height.saturating_sub(margin as u32 * 2).max(1));
+        let panel_top_right = mode_cell().load(Ordering::Relaxed) != MODE_HIDDEN
+            && CORNER.load(Ordering::Relaxed) == CORNER_RIGHT;
+        let x = if panel_top_right {
+            margin.min(width.saturating_sub(draw_w) as i32)
+        } else {
+            (width.saturating_sub(draw_w) as i32 - margin).max(0)
+        };
+        let y = margin.min(height.saturating_sub(draw_h) as i32);
+        blit(gpu, host, list, back, (x, y), (draw_w, draw_h));
     }
 
     /// A box at the bottom left saying what a first run is doing, not over the

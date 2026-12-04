@@ -188,6 +188,13 @@ impl TrackMeta {
         }
     }
 
+    fn artist(&self) -> &str {
+        match self {
+            TrackMeta::Wav(_) => "",
+            TrackMeta::Opus(o) => &o.artist,
+        }
+    }
+
     fn sample_rate(&self) -> u32 {
         match self {
             TrackMeta::Wav(w) => w.sample_rate,
@@ -200,6 +207,7 @@ impl TrackMeta {
 struct OpusTrack {
     path: PathBuf,
     title: String,
+    artist: String,
     channels: usize,
     pre_skip: usize,
     gain_scale: f32,
@@ -285,6 +293,9 @@ struct ChunkRing {
 }
 
 static RING: Mutex<ChunkRing> = Mutex::new(ChunkRing::new());
+
+static ACTIVE_STREAMS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static LAST_REPORTED_STATION: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
 
@@ -507,6 +518,86 @@ fn next_ogg_packet(
     Ok(packets.pop_front())
 }
 
+/// Strips leading playlist track numbers (e.g. `01_`) and turns underscores
+/// into spaces for clean HUD display when no VorbisComment title exists.
+fn pretty_title(stem: &str) -> String {
+    let trimmed = stem.trim();
+    let mut rest = trimmed;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && let Some(after) = rest[digits..].strip_prefix(['_', '-', '.'])
+        && !after.trim().is_empty()
+    {
+        rest = after;
+    }
+    let clean: String = rest
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() {
+        trimmed.to_owned()
+    } else {
+        clean
+    }
+}
+
+/// Parses `TITLE=` and `ARTIST=` fields from a VorbisComment `OpusTags` packet.
+fn parse_opus_tags(packet: &[u8]) -> (Option<String>, Option<String>) {
+    if packet.len() < 16 || &packet[0..8] != b"OpusTags" {
+        return (None, None);
+    }
+    let vendor_len = u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]) as usize;
+    let Some(mut pos) = 12usize.checked_add(vendor_len) else {
+        return (None, None);
+    };
+    if pos + 4 > packet.len() {
+        return (None, None);
+    }
+    let count = u32::from_le_bytes([
+        packet[pos],
+        packet[pos + 1],
+        packet[pos + 2],
+        packet[pos + 3],
+    ]) as usize;
+    pos += 4;
+
+    let mut title = None;
+    let mut artist = None;
+    for _ in 0..count.min(256) {
+        if pos + 4 > packet.len() {
+            break;
+        }
+        let len = u32::from_le_bytes([
+            packet[pos],
+            packet[pos + 1],
+            packet[pos + 2],
+            packet[pos + 3],
+        ]) as usize;
+        pos += 4;
+        let Some(end) = pos.checked_add(len) else {
+            break;
+        };
+        if end > packet.len() {
+            break;
+        }
+        if let Ok(entry) = std::str::from_utf8(&packet[pos..end])
+            && let Some((k, v)) = entry.split_once('=')
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                if k.eq_ignore_ascii_case("title") && title.is_none() {
+                    title = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("artist") && artist.is_none() {
+                    artist = Some(v.to_owned());
+                }
+            }
+        }
+        pos = end;
+    }
+    (title, artist)
+}
+
 fn parse_opus(path: &Path) -> Result<OpusTrack, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut reader = BufReader::with_capacity(16 << 10, file);
@@ -528,14 +619,15 @@ fn parse_opus(path: &Path) -> Result<OpusTrack, String> {
     } else {
         10.0f32.powf(f32::from(output_gain_q8) / (20.0 * 256.0))
     };
-    let title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("track")
-        .to_owned();
+    let (tag_title, tag_artist) = match next_ogg_packet(&mut reader, &mut packets, &mut cur) {
+        Ok(Some(pkt)) => parse_opus_tags(&pkt),
+        _ => (None, None),
+    };
+    let fallback = pretty_title(path.file_stem().and_then(|s| s.to_str()).unwrap_or("track"));
     Ok(OpusTrack {
         path: path.to_owned(),
-        title,
+        title: tag_title.unwrap_or(fallback),
+        artist: tag_artist.unwrap_or_default(),
         channels,
         pre_skip,
         gain_scale,
@@ -616,11 +708,7 @@ fn parse_wav(path: &Path) -> Result<WavTrack, String> {
     if total_frames == 0 {
         return Err("empty audio data".into());
     }
-    let title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("track")
-        .to_owned();
+    let title = pretty_title(path.file_stem().and_then(|s| s.to_str()).unwrap_or("track"));
     Ok(WavTrack {
         path: path.to_owned(),
         title,
@@ -712,9 +800,11 @@ impl StationPlayer {
                 tracing::info!(
                     station = self.name,
                     track = meta.title(),
+                    artist = meta.artist(),
                     sample_rate = meta.sample_rate(),
                     "custom_radio: playing track"
                 );
+                victory_core::radio::set_track(&self.name, meta.title(), meta.artist());
                 self.active = Some(opened);
             } else {
                 self.advance_index();
@@ -1029,6 +1119,10 @@ pub(crate) fn match_packet(stream: usize, packet: &[u8]) -> Option<Option<usize>
                 station = rt.station_names[idx],
                 "custom_radio: overriding stereo ADAT stream"
             );
+            let mut active = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.contains(&stream) {
+                active.push(stream);
+            }
         }
         None if first_seen => {
             tracing::info!(
@@ -1043,6 +1137,16 @@ pub(crate) fn match_packet(stream: usize, packet: &[u8]) -> Option<Option<usize>
     Some(mapped)
 }
 
+/// Notes that a previously active custom radio stream has stopped or reset.
+pub(crate) fn note_stream_stopped(stream: usize) {
+    let mut active = ACTIVE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    active.retain(|&s| s != stream);
+    if active.is_empty() {
+        LAST_REPORTED_STATION.store(usize::MAX, Ordering::Relaxed);
+        victory_core::radio::mark_inactive();
+    }
+}
+
 /// Reads `frames` of 48 kHz interleaved stereo `f32` PCM (`2 * frames` floats)
 /// from custom station `station_idx`.
 pub(crate) fn read_stereo_f32(station_idx: usize, out: &mut [f32]) {
@@ -1054,10 +1158,14 @@ pub(crate) fn read_stereo_f32(station_idx: usize, out: &mut [f32]) {
         out.fill(0.0);
         return;
     };
-    player
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fill_stereo_f32(out);
+    let mut guard = player.lock().unwrap_or_else(|e| e.into_inner());
+    let switched_station =
+        LAST_REPORTED_STATION.swap(station_idx, Ordering::Relaxed) != station_idx;
+    guard.fill_stereo_f32(out);
+    if switched_station && let Some(meta) = guard.tracks.get(guard.track_idx) {
+        victory_core::radio::set_track(&guard.name, meta.title(), meta.artist());
+    }
+    victory_core::radio::note_audio_tick();
 }
 
 #[cfg(test)]
@@ -1259,5 +1367,29 @@ adat_ids = [
 
         assert_eq!(ring.find_adat(&pkt), Some((0x2763_5e05, 8)));
         assert_eq!(ring.find_adat(&[0xfc, 0x00, 0x00, 0x01]), None);
+    }
+
+    #[test]
+    fn parses_opus_tags_and_cleans_filenames() {
+        assert_eq!(
+            pretty_title("01_Expensive_Depression"),
+            "Expensive Depression"
+        );
+        assert_eq!(pretty_title("midnight-drive_mix"), "midnight-drive mix");
+
+        let mut tags = Vec::new();
+        tags.extend_from_slice(b"OpusTags");
+        tags.extend_from_slice(&4u32.to_le_bytes());
+        tags.extend_from_slice(b"test");
+        tags.extend_from_slice(&2u32.to_le_bytes());
+        let c1 = b"ARTIST=Example Artist";
+        let c2 = b"TITLE=Expensive Depression";
+        for c in [c1.as_slice(), c2.as_slice()] {
+            tags.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            tags.extend_from_slice(c);
+        }
+        let (title, artist) = parse_opus_tags(&tags);
+        assert_eq!(title.as_deref(), Some("Expensive Depression"));
+        assert_eq!(artist.as_deref(), Some("Example Artist"));
     }
 }

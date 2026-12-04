@@ -161,6 +161,21 @@ Any folder containing valid `.opus` or `.wav` tracks loads automatically. WAV
 files at other sample rates (such as 44.1 kHz) or PCM bit depths (16-bit, 24-bit,
 32-bit float) are converted/resampled cleanly on the fly.
 
+## On-screen "Now Playing" HUD
+
+The game's built-in radio wheel continues to show the original slot's title/artist
+from its internal metadata tables. To display the actual custom song being
+played, `victory-gpu` renders a **Now Playing** overlay box while a mapped custom
+radio station is actively streaming (hiding automatically when you leave the
+vehicle, pause, or switch back to a vanilla station):
+
+- Press **`F4`** in-game (without `Alt`) to toggle the Now Playing box on or off immediately.
+- Configure `VICTORY_CUSTOM_RADIO_HUD` in `run.conf` or the `F1` menu (`Misc -> Custom radio now playing`):
+  - `1` (default): stays visible while custom radio audio is actively playing.
+  - `toast`: pops up for 6 seconds whenever you tune onto the station or a new track starts.
+  - `0`: disabled.
+- Reads `TITLE` and `ARTIST` metadata from Ogg `.opus` `OpusTags` when present, or falls back to a cleaned filename.
+
 ## Changing radio station icons / artwork
 
 Replacing radio wheel artwork is **not implemented yet**. UI textures and radio
@@ -175,6 +190,7 @@ matching GPU/tiled surface.
 | Variable | Effect |
 |---|---|
 | `VICTORY_CUSTOM_RADIO=1` | Enables custom radio stream matching and replacement |
+| `VICTORY_CUSTOM_RADIO_HUD=1\|toast\|0` | Controls the live Now Playing overlay (`F4` toggles in-game) |
 | `VICTORY_CUSTOM_RADIO_DIR=<path>` | Uses `<path>` instead of `local/custom_radio/` |
 | `VICTORY_CUSTOM_RADIO_ALL=1` | Overrides every stereo `ADAT` stream using the first station |
 | `VICTORY_RADIO_PROBE=1` | Diagnostic logging for DirectStorage `audio.rpf` reads, XMA, and XAPU streams |
