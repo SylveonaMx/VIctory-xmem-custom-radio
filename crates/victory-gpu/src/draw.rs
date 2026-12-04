@@ -942,6 +942,10 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// it. A look reads 48 KiB.
 const BLANK_RECHECK_FRAMES: u64 = 8;
 
+/// Frames between periodic fingerprint audits of write-watched heap texture
+/// slots that reported no writes (`looks_same` audit overhead reduction).
+const WATCH_AUDIT_FRAMES: u64 = 1200;
+
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3806,7 +3810,7 @@ impl State {
                 let trusted = pages.is_some()
                     && prior.is_some_and(|since| since != 0)
                     && !notified
-                    && !(frame + u64::from(index)).is_multiple_of(120);
+                    && !(frame + u64::from(index)).is_multiple_of(WATCH_AUDIT_FRAMES);
                 let (same, blank) = if trusted {
                     (true, false)
                 } else if notified {

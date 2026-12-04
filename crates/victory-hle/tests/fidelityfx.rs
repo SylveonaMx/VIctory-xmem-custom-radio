@@ -687,6 +687,35 @@ fn frame_generation_prepare_v1_and_snapshots_work_on_the_host() {
         ids: *mut u64,
         names: *mut *const std::ffi::c_char,
     }
+    let mut ml_provider_id = None;
+    let mut d_count = 0u64;
+    let mut d_vers = Versions {
+        header: header(4),
+        effect: 0x20001,
+        device: host.as_raw(),
+        count: &mut d_count,
+        ids: null_mut(),
+        names: null_mut(),
+    };
+    if unsafe { query(null_mut(), &mut d_vers.header) } == 0 && d_count > 0 {
+        let mut d_ids = vec![0u64; d_count as usize];
+        let mut d_names = vec![null::<std::ffi::c_char>(); d_count as usize];
+        d_vers.ids = d_ids.as_mut_ptr();
+        d_vers.names = d_names.as_mut_ptr();
+        if unsafe { query(null_mut(), &mut d_vers.header) } == 0 {
+            for (&id, &n) in d_ids.iter().zip(d_names.iter()) {
+                if !n.is_null() {
+                    let s = unsafe { std::ffi::CStr::from_ptr(n) }.to_bytes();
+                    eprintln!("FG device provider: {id:#x} -> {:?}", unsafe {
+                        std::ffi::CStr::from_ptr(n)
+                    });
+                    if s.starts_with(b"4.") && !s.ends_with(b"*") {
+                        ml_provider_id = Some(id);
+                    }
+                }
+            }
+        }
+    }
     let mut count = 0u64;
     let mut vers = Versions {
         header: header(4),
@@ -967,4 +996,133 @@ fn frame_generation_prepare_v1_and_snapshots_work_on_the_host() {
         assert!(host.GetDeviceRemovedReason().is_ok());
     }
     assert_eq!(unsafe { destroy(&mut ctx, null()) }, 0);
+
+    // When the driver exposes a non-wildcard 4.x ML Frame Generation provider,
+    // verify PrepareV2 (0x2000c) with camera pose vectors + Generate (0x20003) succeed.
+    if let Some(ml_id) = ml_provider_id {
+        let mut ml_prov = ProviderOverride {
+            header: Header {
+                kind: 5,
+                next: &mut ver.header,
+            },
+            id: ml_id,
+        };
+        let mut ml_create = CreateFg {
+            header: Header {
+                kind: 0x20001,
+                next: &mut ml_prov.header,
+            },
+            flags: 1 << 3,
+            display: [640, 360],
+            max_render: [320, 180],
+            format: 10,
+        };
+        let mut ml_ctx = null_mut();
+        assert_eq!(
+            unsafe { create(&mut ml_ctx, &mut ml_create.header, null()) },
+            0,
+            "ML FG context create failed for provider {ml_id:#x}"
+        );
+        assert_eq!(unsafe { configure(&mut ml_ctx, &mut cfg.header) }, 0);
+
+        let ml_alloc: ID3D12CommandAllocator = unsafe {
+            host.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap()
+        };
+        let ml_list: ID3D12GraphicsCommandList = unsafe {
+            host.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &ml_alloc, None)
+                .unwrap()
+        };
+
+        #[repr(C)]
+        struct PrepareV2 {
+            header: Header,
+            id: u64,
+            flags: u32,
+            list: *mut c_void,
+            render: [u32; 2],
+            jitter: [f32; 2],
+            scale: [f32; 2],
+            time_ms: f32,
+            reset: bool,
+            camera: [f32; 4],
+            depth: FfxRes,
+            motion: FfxRes,
+            camera_position: [f32; 3],
+            camera_up: [f32; 3],
+            camera_right: [f32; 3],
+            camera_forward: [f32; 3],
+        }
+        assert_eq!(size_of::<PrepareV2>(), 232);
+        let mut ml_prep = PrepareV2 {
+            header: header(0x2000c),
+            id: 0,
+            flags: 0,
+            list: ml_list.as_raw(),
+            render: [320, 180],
+            jitter: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            time_ms: 16.6,
+            reset: true,
+            camera: [1000.0, 0.15, 0.5, 1.0],
+            depth: FfxRes {
+                resource: depth_snap.as_raw(),
+                description: [2, 28, 320, 180, 1, 1, 0, 4],
+                state: 4,
+            },
+            motion: FfxRes {
+                resource: mv_snap.as_raw(),
+                description: [2, 18, 320, 180, 1, 1, 0, 0],
+                state: 4,
+            },
+            camera_position: [0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0],
+            camera_right: [1.0, 0.0, 0.0],
+            camera_forward: [0.0, 0.0, 1.0],
+        };
+        let ml_v2_code = unsafe { dispatch(&mut ml_ctx, &mut ml_prep.header) };
+        eprintln!("ML PREPARE V2 (0x2000c) dispatch code = {ml_v2_code}");
+        assert_eq!(ml_v2_code, 0, "ML PrepareV2 (0x2000c) rejected");
+
+        let mut ml_gen = GenerateFg {
+            header: header(0x20003),
+            list: ml_list.as_raw(),
+            color: FfxRes {
+                resource: color.as_raw(),
+                description: [2, 10, 640, 360, 1, 1, 0, 0],
+                state: 4 | 8,
+            },
+            output: [
+                FfxRes {
+                    resource: out.as_raw(),
+                    description: [2, 10, 640, 360, 1, 1, 0, 2],
+                    state: 4 | 8,
+                },
+                empty_res,
+                empty_res,
+                empty_res,
+            ],
+            count: 1,
+            reset: true,
+            transfer: 0,
+            luminance: [0.0, 0.0],
+            rect: [0, 0, 640, 360],
+            id: 0,
+        };
+        let ml_gen_code = unsafe { dispatch(&mut ml_ctx, &mut ml_gen.header) };
+        eprintln!("ML GENERATE (0x20003) dispatch code = {ml_gen_code}");
+        assert_eq!(ml_gen_code, 0, "ML Generate (0x20003) rejected");
+        unsafe {
+            ml_list.Close().unwrap();
+            let raw_list: ID3D12CommandList = ml_list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(raw_list)]);
+            let fence: ID3D12Fence = host.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(host.GetDeviceRemovedReason().is_ok());
+        }
+        assert_eq!(unsafe { destroy(&mut ml_ctx, null()) }, 0);
+    }
 }

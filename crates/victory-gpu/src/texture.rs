@@ -123,7 +123,7 @@ static VERSION_COUNTS: [std::sync::atomic::AtomicU64; 4] =
 /// Frames between two hashes of a guarded texture nothing told a write of:
 /// the audit of the guards. No run has found a change by it (the play logs
 /// and the bench count them: `texture_unguarded_changes`, "audit misses").
-const AUDIT_FRAMES: u64 = 120;
+const AUDIT_FRAMES: u64 = 1200;
 
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.

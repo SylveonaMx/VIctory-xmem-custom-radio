@@ -684,6 +684,8 @@ impl Clone for Backing {
 
 static SNAP_POOL: Mutex<Vec<Arc<SnapshotSlot>>> = Mutex::new(Vec::new());
 
+const SNAP_POOL_LIMIT: usize = 12;
+
 fn snapshot_resource(
     host: &crate::host::Host,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
@@ -767,7 +769,7 @@ fn acquire_snapshot(
                 return Some(slot.clone());
             }
         }
-        if pool.len() >= 8 {
+        if pool.len() >= SNAP_POOL_LIMIT {
             return None;
         }
     }
@@ -781,7 +783,7 @@ fn acquire_snapshot(
         busy: AtomicU32::new(2),
     });
     let mut pool = SNAP_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < 8 {
+    if pool.len() < SNAP_POOL_LIMIT {
         pool.push(slot.clone());
     }
     Some(slot)
@@ -1348,26 +1350,33 @@ impl Presentation {
         let orphaned = self.direct.as_ref().is_some_and(|d| d.pending.is_some());
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || orphaned;
         let mut barriers = Vec::new();
+        let mut depth_desc = input.frame.depth_desc;
+        let mut motion_desc = input.frame.motion_desc;
         let (depth, motion) = match &input.backing {
             Backing::Snapshot(lease) => {
                 list.keep(&lease.0.depth);
                 list.keep(&lease.0.motion);
+                // Snapshot textures are always single-slice, single-mip (`DepthOrArraySize = 1, MipLevels = 1`).
+                depth_desc[4] = 1;
+                depth_desc[5] = 1;
+                motion_desc[4] = 1;
+                motion_desc[5] = 1;
                 (
                     Resource {
                         resource: lease.0.depth.as_raw(),
-                        description: input.frame.depth_desc,
+                        description: depth_desc,
                         state: FFX_COMPUTE_READ,
                     },
                     Resource {
                         resource: lease.0.motion.as_raw(),
-                        description: input.frame.motion_desc,
+                        description: motion_desc,
                         state: FFX_COMPUTE_READ,
                     },
                 )
             }
             Backing::Live { depth, motion } => (
-                read(list, depth, input.frame.depth_desc, &mut barriers),
-                read(list, motion, input.frame.motion_desc, &mut barriers),
+                read(list, depth, depth_desc, &mut barriers),
+                read(list, motion, motion_desc, &mut barriers),
             ),
         };
         if !barriers.is_empty() {
