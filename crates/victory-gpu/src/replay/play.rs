@@ -409,7 +409,14 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
         for part in &p.parts {
             match part {
                 wire::Part::Code { kind, blob } => {
-                    let c = &frame.codes[*blob as usize];
+                    // The recorder stores `u32::MAX` when it could not append the
+                    // code to `shaders.bin` (record.rs `Codes::code`), and `pso.rs`
+                    // already refuses such a pipeline by name; a dump of the other
+                    // pipelines should not die on it.
+                    let Some(c) = frame.codes.get(*blob as usize) else {
+                        let _ = write!(line, " {kind}=<not in the capture>");
+                        continue;
+                    };
                     let mut bytes = vec![0; c.len as usize];
                     read_at(&file, &mut bytes, c.at)?;
                     let name: String = c.hash[..8].iter().map(|b| format!("{b:02x}")).collect();

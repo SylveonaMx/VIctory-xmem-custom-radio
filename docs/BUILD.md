@@ -46,6 +46,7 @@ wayland-protocols >= 1.49
 |---|---|
 | `./setup.sh` | Runs `sdk dlls mesa vkd3d wine prefix victory` |
 | `./setup.sh fsr4` | Optional FSR 4 step; also needs files from Proton |
+| `./setup.sh win11` | Optional: the prefix reports Windows 11, which `VICTORY_FIDELITYFX_FRAMEGEN=4` needs (with an MLFG-capable `amdxc64.dll` from `./setup.sh fsr4`). It changes the version for the whole prefix; undo with `(source ./env.sh; "$WINE_BIN" winecfg -v win10)` |
 | `./setup.sh <step>` | Rebuilds one step |
 
 It fetches and builds:

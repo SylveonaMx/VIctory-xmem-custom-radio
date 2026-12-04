@@ -38,8 +38,10 @@ time.
   presents.
 - At 60 Hz with one generated frame per rendered frame, the target render
   interval is about 33.3 ms.
-- With `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1`, the `stats: fg_direct` log line
-  counts presents and shows where real frames landed.
+- With `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` or `=4`, the `stats: fg_direct`
+  log line counts presents and shows where real frames landed; `pose` and
+  `no_pose` count frames with and without a camera pose while the ML generator
+  is live (0 otherwise).
 
 ### Guest-memory latency benchmark
 

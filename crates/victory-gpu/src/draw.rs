@@ -5368,6 +5368,30 @@ impl State {
         out
     }
 
+    fn record_framegen_camera(&self, list: &HostList) {
+        let Some(pipeline) = self.draw_pipeline() else {
+            return;
+        };
+        // The velocity pass, identified by both of its shaders.
+        let has = |hash: &str| pipeline.stages.iter().any(|s| s.shader.hash == hash);
+        if !has("4adcfeaa24ae6450") || !has("9ab96b7a002d6ac8") {
+            return;
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(1) else {
+            return;
+        };
+        let Some(handle) = table.checked_add(8 * 4) else {
+            return;
+        };
+        let Some(View::Constant(address, size)) = crate::descriptor::checked_view(handle) else {
+            return;
+        };
+        let Some(viewport) = self.viewports.first() else {
+            return;
+        };
+        crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -5406,6 +5430,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             if let Some(p) = self.draw_pipeline() {
                 self.tiled(list, p, false, false, None);
+            }
+            if count == 3 && instances == 1 && crate::framegen::ml_active() {
+                self.record_framegen_camera(list);
             }
             unsafe {
                 list.list

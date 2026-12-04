@@ -45,7 +45,10 @@
 /// (`victory-gpu`'s `frame`), 0 for no wait at all. `None` if unset or
 /// malformed (said why).
 pub fn asked_interval_ms() -> Option<f64> {
-    let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").unwrap_or_else(|_| "10".into());
+    // Unset: the title keeps its own rate, as victory-gpu's frame clock does
+    // since 72e5d49. Defaulting to 10 ms here gave the title rate 100 while
+    // the clock followed the title, so the world ran past its 30 fps.
+    let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
     if spec.trim() == "title" {
         return None;
     }

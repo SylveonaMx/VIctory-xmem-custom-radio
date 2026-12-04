@@ -722,6 +722,7 @@ impl Work for Job {
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
+            Job::Map(..) => "the line: page mappings",
             _ => "the line: a wait that is met",
         });
         if forced {

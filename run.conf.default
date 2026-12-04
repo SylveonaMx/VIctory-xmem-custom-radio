@@ -49,12 +49,17 @@ VICTORY_FSR_4K=
 # label: FSR 4 for the game's upscaler
 VICTORY_FSR_HOST=
 
-# AMD frame generation on top of FSR 4.
+# AMD frame generation on top of FSR 4. 4: experimental ML frame generation
+# (FSR FG 4.x from the driver), direct only; RDNA 4, run ./setup.sh win11
+# once, and ./setup.sh fsr4 with GE-Proton 11, Proton-EM 10.0-33+ or
+# proton-cachyos installed (its amdxc64.dll). Otherwise 4 falls back to the
+# built-in 3.x generator, direct.
+# choices: 0|1|4
 # label: Frame generation
 VICTORY_FIDELITYFX_FRAMEGEN=
 
 # With frame generation: without AMD's proxy swap chain, on VIctory's own
-# queue; the real frame is shown half a frame after the generated one.
+# queue; the real frame is shown half a frame after the generated one. Always on with 4.
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 

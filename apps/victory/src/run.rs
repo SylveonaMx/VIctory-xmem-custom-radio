@@ -166,7 +166,8 @@ pub fn run(
         } else {
             &display_mode
         };
-        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+        // 4: the driver's ML generator, on the direct path only (3.x direct if it is unavailable).
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1" || v == "4") {
             match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
                 Ok(dll) => println!("frame gen      {dll}"),
                 Err(why) => eprintln!("VIctory: no frame generation: {why}"),
