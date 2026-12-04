@@ -209,6 +209,7 @@ fn wide(path: *const u16) -> Wide {
 
 /// Every title path at debug level, with the host path if rewritten.
 fn trace(path: &[u16], host: Option<&[u16]>) {
+    super::radio_probe::note_win32_open(path);
     tracing::debug!(
         path = %String::from_utf16_lossy(path),
         host = host.map(|h| String::from_utf16_lossy(&h[..h.len() - 1])),

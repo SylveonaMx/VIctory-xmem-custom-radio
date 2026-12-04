@@ -151,6 +151,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    super::radio_probe::note_dstorage_file(&kept, file as usize);
+    super::custom_radio::note_dstorage_file(&kept, file as usize);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -700,6 +702,19 @@ fn work(scheduler: &'static Scheduler) {
         let result = execute(&job.request);
         reading.end();
         walls_request(&job.request, &result, started);
+        let probe_source = if job.request.options & MEMORY_SOURCE != 0 {
+            0
+        } else {
+            job.request.source as usize
+        };
+        super::radio_probe::dstorage_read(
+            probe_source,
+            job.request.offset,
+            job.request.source_size,
+            job.request.destination_size,
+            job.request.options,
+            result.is_ok(),
+        );
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
             traced.end(&job, &result);
@@ -1329,8 +1344,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        let source = if options & MEMORY_SOURCE != 0 {
+            0
+        } else {
+            request.source as usize
+        };
+        let offset = request.offset;
+        return into_destination(request, size, |out| {
+            read_into(request, out)?;
+            super::custom_radio::on_audio_rpf_read(source, offset, out);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)

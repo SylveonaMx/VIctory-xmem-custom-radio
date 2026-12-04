@@ -10,7 +10,10 @@
 
 #[cfg(windows)]
 pub(crate) mod apu;
-pub mod audio;
+#[cfg(windows)]
+pub(crate) mod audio;
+#[cfg(windows)]
+pub(crate) mod custom_radio;
 pub mod bink;
 pub mod d3d12x;
 pub(crate) mod display;
@@ -29,6 +32,8 @@ pub mod lifecycle;
 pub(crate) mod media;
 #[cfg(windows)]
 pub(crate) mod net;
+#[cfg(windows)]
+pub(crate) mod radio_probe;
 pub(crate) mod rpcrt4;
 pub(crate) mod speech;
 pub(crate) mod storage;

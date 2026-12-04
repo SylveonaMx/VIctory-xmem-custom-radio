@@ -440,6 +440,32 @@ impl Xma {
             },
         });
         drop(slot);
+        if super::radio_probe::enabled() {
+            const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+            let channels = context.channels();
+            let packets = context.field(0, 0, 12);
+            let rate = RATES[context.field(1, 27, 2) as usize];
+            let input0 = context.get(5) & !0x7ff;
+            let (fnv, head) = heap_bytes(
+                input0,
+                (packets as usize * xma::PACKET_BYTES).min(64),
+            )
+            .map_or((0, String::new()), |b| {
+                (
+                    super::radio_probe::fnv64(b),
+                    super::radio_probe::hex_prefix(b, 16),
+                )
+            });
+            tracing::info!(
+                index,
+                channels,
+                rate,
+                packets,
+                fnv = format_args!("{fnv:#018x}"),
+                head,
+                "radio_probe: xma ENABLE"
+            );
+        }
         wake_decoder();
     }
 
@@ -451,6 +477,17 @@ impl Xma {
             return;
         };
         let t = &voice.trace;
+        if super::radio_probe::enabled() {
+            tracing::info!(
+                index,
+                ms = t.since.elapsed().as_millis(),
+                produced = t.produced,
+                frames = t.frames,
+                bad_frames = t.bad_frames,
+                peak = t.peak,
+                "radio_probe: xma DISABLE"
+            );
+        }
         tracing::debug!(
             index,
             ms = t.since.elapsed().as_millis(),
@@ -489,6 +526,32 @@ impl Xma {
             t.partial_takes += u32::from(blocks < size);
         }
         drop(slot);
+        if super::radio_probe::enabled() {
+            const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+            let channels = context.channels();
+            let packets = context.field(0, 0, 12);
+            let rate = RATES[context.field(1, 27, 2) as usize];
+            let input0 = context.get(5) & !0x7ff;
+            let (fnv, head) = heap_bytes(
+                input0,
+                (packets as usize * xma::PACKET_BYTES).min(64),
+            )
+            .map_or((0, String::new()), |b| {
+                (
+                    super::radio_probe::fnv64(b),
+                    super::radio_probe::hex_prefix(b, 16),
+                )
+            });
+            tracing::info!(
+                index,
+                channels,
+                rate,
+                packets,
+                fnv = format_args!("{fnv:#018x}"),
+                head,
+                "radio_probe: xma ENABLE"
+            );
+        }
         wake_decoder();
     }
 

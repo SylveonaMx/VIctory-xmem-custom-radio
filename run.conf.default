@@ -367,6 +367,10 @@ VICTORY_DUALSENSE_RUMBLE=
 # label: Haptics strength
 VICTORY_HAPTICS_GAIN_DB=8
 
+# Override mapped radio ADAT streams with local playlists in local/custom_radio/.
+# label: Custom radio stations
+VICTORY_CUSTOM_RADIO=
+
 # No sound.
 # label: Mute sound
 MUTE=

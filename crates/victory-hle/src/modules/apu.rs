@@ -132,11 +132,31 @@ pub(crate) struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    probe: Vec<ProbeStream>,
+    custom: Vec<StreamChoice>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+enum StreamChoice {
+    #[default]
+    Stock,
+    Pending {
+        packets_checked: u8,
+    },
+    Custom(usize),
+}
+
+#[derive(Default, Clone, Copy)]
+struct ProbeStream {
+    channels: u32,
+    packets: u64,
+    frames: u64,
+    max_peak: f32,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -206,6 +226,8 @@ pub(crate) extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            probe: vec![ProbeStream::default(); streams],
+            custom: vec![StreamChoice::Stock; streams],
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -269,11 +291,21 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State {
+        streams,
+        probe,
+        custom,
+        queued,
+        results,
+        commands,
+        dequeued: _,
+    } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
-            let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
+            let act = unsafe { command.cast::<Activate>().read_unaligned() };
+            let channels = act.channels;
             tracing::debug!(stream, channels, "Opus stream activated");
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
@@ -283,35 +315,163 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
                 match OpusDecoder::new(48_000, channels as usize) {
                     Ok(d) => {
                         *decoder = Some(d);
+                        probe[stream] = ProbeStream {
+                            channels,
+                            ..Default::default()
+                        };
+                        custom[stream] = if channels == 2 && super::custom_radio::active() {
+                            StreamChoice::Pending { packets_checked: 0 }
+                        } else {
+                            StreamChoice::Stock
+                        };
+                        if super::radio_probe::enabled() {
+                            let init_hex = if !act.init.is_null() && act.init_length > 0 {
+                                // SAFETY: title-provided init header of `init_length` bytes.
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(
+                                        act.init.cast::<u8>(),
+                                        (act.init_length as usize).min(64),
+                                    )
+                                };
+                                super::radio_probe::hex_prefix(slice, 32)
+                            } else {
+                                String::new()
+                            };
+                            let init_length = act.init_length;
+                            let start_pitch = act.start_pitch;
+                            tracing::info!(
+                                stream,
+                                channels,
+                                init_length,
+                                start_pitch,
+                                options = connection.options,
+                                init_hex,
+                                "radio_probe: xapu ACTIVATE"
+                            );
+                        }
                         S_OK
                     }
                     Err(_) => E_INVALIDARG,
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => {
+            if super::radio_probe::enabled() && decoder.is_some() {
+                let p = probe[stream];
+                tracing::info!(
+                    stream,
+                    channels = p.channels,
+                    packets = p.packets,
+                    frames = p.frames,
+                    max_peak = p.max_peak,
+                    "radio_probe: xapu DEACTIVATE"
+                );
+            }
+            *decoder = None;
+            probe[stream] = ProbeStream::default();
+            custom[stream] = StreamChoice::Stock;
+        }
         RESET => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
+                custom[stream] = if d.channels() == 2 && super::custom_radio::active() {
+                    StreamChoice::Pending { packets_checked: 0 }
+                } else {
+                    StreamChoice::Stock
+                };
+                if super::radio_probe::enabled() {
+                    let p = probe[stream];
+                    tracing::info!(
+                        stream,
+                        packets = p.packets,
+                        frames = p.frames,
+                        max_peak = p.max_peak,
+                        "radio_probe: xapu RESET"
+                    );
+                }
             }
         }
         NOTIFY => {}
         PROCESS => {
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
-                None => result.error = INVALID_STREAM,
+            if let StreamChoice::Pending { packets_checked } = custom[stream]
+                && !command.input.is_null()
+                && command.input_length > 0
+            {
+                // SAFETY: title-provided packet in connection memory.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(command.input, command.input_length as usize)
+                };
+                custom[stream] = match super::custom_radio::match_packet(stream, bytes) {
+                    Some(Some(idx)) => StreamChoice::Custom(idx),
+                    Some(None) => StreamChoice::Stock,
+                    None if packets_checked >= 2 => StreamChoice::Stock,
+                    None => StreamChoice::Pending {
+                        packets_checked: packets_checked + 1,
+                    },
+                };
+            }
+            let override_station = match custom[stream] {
+                StreamChoice::Custom(idx) => Some(idx),
+                _ => None,
+            };
+            let peak = match decoder {
+                Some(d) => process(d, connection.options, &command, override_station, &mut result),
+                None => {
+                    result.error = INVALID_STREAM;
+                    0.0
+                }
+            };
+            if super::radio_probe::enabled() {
+                let p = &mut probe[stream];
+                p.packets += 1;
+                p.frames += u64::from(result.frames);
+                p.max_peak = p.max_peak.max(peak);
+                if p.packets <= 3 || p.packets.is_multiple_of(1000) {
+                    let (fnv, head) = if !command.input.is_null() && command.input_length > 0 {
+                        // SAFETY: title-provided packet in connection memory.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(command.input, command.input_length as usize)
+                        };
+                        (
+                            super::radio_probe::fnv64(bytes),
+                            super::radio_probe::hex_prefix(bytes, 16),
+                        )
+                    } else {
+                        (0, String::new())
+                    };
+                    let err = result.error as u32;
+                    let first_frame = command.first_frame;
+                    let frame_count = command.frame_count;
+                    let input_length = command.input_length;
+                    let decoded_frames = result.frames;
+                    tracing::info!(
+                        stream,
+                        pkt = p.packets,
+                        channels = p.channels,
+                        first_frame,
+                        frame_count,
+                        input_length,
+                        decoded_frames,
+                        peak,
+                        max_peak = p.max_peak,
+                        fnv = format_args!("{fnv:#018x}"),
+                        head,
+                        err = format_args!("{err:#010x}"),
+                        "radio_probe: xapu PROCESS"
+                    );
+                }
             }
         }
         _ => return INVALID_COMMAND,
     }
-    state.queued[stream] += 1;
-    state.commands = state.commands.wrapping_add(1);
-    state.results.push_back(result);
+    queued[stream] += 1;
+    *commands = commands.wrapping_add(1);
+    results.push_back(result);
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(state.commands) };
+        unsafe { total.write(*commands) };
     }
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
@@ -320,9 +480,17 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
-/// Decodes one packet into the command's output buffer, keeping the frames
-/// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+/// Decodes one packet (or substitutes custom-radio PCM if matched) into the
+/// command's output buffer, keeping the frames from `first_frame` on, at most
+/// `frame_count` of them. Returns peak sample amplitude when `radio_probe` is
+/// active.
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    custom_station: Option<usize>,
+    result: &mut ApuResult,
+) -> f32 {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -331,7 +499,17 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     result.output = output;
     if input.is_null() || output.is_null() || input_length == 0 {
         result.error = E_INVALIDARG;
-        return;
+        return 0.0;
+    }
+    if let Some(station_idx) = custom_station
+        && channels == 2
+    {
+        let decoded = command.frame_count as usize;
+        let first = (command.first_frame as usize).min(decoded);
+        let frames = (decoded - first).min(output_length as usize / (4 * channels));
+        let mut kept = vec![0.0f32; frames * channels];
+        super::custom_radio::read_stereo_f32(station_idx, &mut kept);
+        return write_pcm(output, output_length, options, channels, frames, &kept, result);
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
@@ -340,7 +518,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
-            return;
+            return 0.0;
         }
     };
     let first = (command.first_frame as usize).min(decoded);
@@ -348,6 +526,23 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
+    write_pcm(output, output_length, options, channels, frames, kept, result)
+}
+
+fn write_pcm(
+    output: *mut u8,
+    _output_length: u32,
+    options: u32,
+    channels: usize,
+    frames: usize,
+    kept: &[f32],
+    result: &mut ApuResult,
+) -> f32 {
+    let peak = if super::radio_probe::enabled() {
+        kept.iter().fold(0.0f32, |m, &s| m.max(s.abs()))
+    } else {
+        0.0
+    };
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
@@ -369,6 +564,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     result.frames = frames as u32;
     result.output_length = bytes as u32;
+    peak
 }
 
 pub(crate) extern "system" fn XApuDequeueResult(
