@@ -15,7 +15,7 @@ for cmd in python3 ffmpeg; do
     fi
 done
 
-exec python3 - "$@" <<'PYEOF'
+exec python3 /dev/fd/3 "$@" 3<<'PYEOF'
 from __future__ import annotations
 
 import argparse
@@ -1334,7 +1334,10 @@ def cmd_navidrome(args: argparse.Namespace) -> None:
     root: Path = args.root
     sub = args.nav_cmd
     if sub == "setup":
-        url = (args.url or input("Navidrome URL (e.g. https://music.example.com or http://127.0.0.1:4533): ")).strip().rstrip("/")
+        raw_url = args.url or args.url_pos or input("Navidrome URL (e.g. https://music.example.com or http://127.0.0.1:4533): ")
+        url = raw_url.strip().rstrip("/")
+        if url and "://" not in url:
+            url = "https://" + url
         user = (args.user or input("Username: ")).strip()
         api_key = args.api_key or ""
         salt = ""
@@ -1595,7 +1598,8 @@ def build_parser() -> argparse.ArgumentParser:
     nav = sub.add_parser("navidrome", help="connect a self-hosted Navidrome / OpenSubsonic music server")
     nav_sub = nav.add_subparsers(dest="nav_cmd", required=True)
     nav_set = nav_sub.add_parser("setup", help="save server URL/credentials and sync playlists")
-    nav_set.add_argument("--url", help="server base URL (e.g. https://music.example.com)")
+    nav_set.add_argument("url_pos", nargs="?", metavar="URL", help="server base URL (e.g. https://music.example.com)")
+    nav_set.add_argument("--url", help="server base URL (alternative to positional URL)")
     nav_set.add_argument("--user", help="username")
     nav_set.add_argument("--password", help="password (stored as salted MD5 token only)")
     nav_set.add_argument("--api-key", help="OpenSubsonic apiKey (optional alternative to user/password)")
