@@ -2498,9 +2498,10 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled: their dynamic
-/// descriptor slots, upload memory and scratch chunks are held until then, and
-/// a frame's lists held all at once ran the slots out before (run 45).
-const LATE_MOST: usize = 256;
+/// descriptor slots, upload memory and scratch chunks are held until then.
+/// 256 (~1.1 frames) stalled frame N+1 mid-submission waiting on frame N; 512
+/// matches `list::IDLE_MOST` while staying comfortably within `dynamic_slots`.
+const LATE_MOST: usize = 512;
 
 struct PlacedFlight {
     number: u64,

@@ -4004,7 +4004,7 @@ impl State {
                     continue;
                 }
                 let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                if n == 1 || (n <= 10_000 && n.is_multiple_of(2_500)) || n.is_multiple_of(50_000) {
                     tracing::info!(
                         so_far = n,
                         slot = index,
