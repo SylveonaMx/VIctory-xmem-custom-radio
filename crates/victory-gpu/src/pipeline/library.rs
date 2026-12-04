@@ -50,7 +50,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -440,11 +440,6 @@ fn same_name(name: &str) -> name_gate::Guard<'_> {
         .enter(name)
 }
 
-fn one_call() -> Option<MutexGuard<'static, ()>> {
-    static CALLING: Mutex<()> = Mutex::new(());
-    (&false).then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// A saved library that could not replace [`LIBRARY_FILE`] while this run
 /// had it mapped (a system that refuses to replace a mapped file): the next
@@ -617,7 +612,6 @@ pub(crate) fn pipeline(
     let began = crate::clock::Instant::now();
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
-        let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
@@ -699,8 +693,7 @@ fn writer() -> Option<&'static SyncSender<Write>> {
                             Ok(Write::Store(name, pso)) => {
                                 if let Some(lib) = library() {
                                     let wide = HSTRING::from(name.as_str());
-                                    let _all = one_call();
-                                    let _call = call("store", &name);
+                                                                let _call = call("store", &name);
                                     if unsafe {
                                         lib.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso)
                                     }
@@ -756,7 +749,6 @@ fn write_cache(dir: &std::path::Path) {
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
     let bytes = if let Some(library) = library {
-        let _all = one_call();
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;

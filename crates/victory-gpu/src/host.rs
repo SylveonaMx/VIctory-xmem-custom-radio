@@ -3744,7 +3744,10 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 pub(crate) fn walls_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_WALLS_TRACE").is_some_and(|v| v == "1" || v == "2")
+        std::env::var("VICTORY_WALLS_TRACE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .is_some_and(|level| level != 0)
     })
 }
 
@@ -7637,12 +7640,13 @@ pub(crate) fn hdr() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1"))
 }
 
-/// The most nits the title was told the display shows (`VICTORY_HDR_NITS`).
+/// The most nits the title was told the display shows (`VICTORY_HDR_NITS`,
+/// finite and above 0: the same rule the title's side uses).
 pub(crate) fn hdr_nits() -> f32 {
     std::env::var("VICTORY_HDR_NITS")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| *v > 0.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1000.0)
 }
 

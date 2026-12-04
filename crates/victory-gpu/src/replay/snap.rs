@@ -908,7 +908,7 @@ impl Capture {
         self.present_at += total;
         match gpu::rgb(width, height, pitch, desc.Format.0, bytes) {
             Some(rgb) => std::fs::write(
-                r.folder.join(format!("frame-{}.png", self.frame)),
+                r.folder.join(format!("frame-{}.png", self.frame + 1)),
                 crate::capture::png(width, height, &rgb),
             )?,
             None => r.problem("the presented format is not shown in a PNG"),

@@ -717,9 +717,7 @@ pub(crate) fn open_batch(
     let budget = list.budget()?;
     let (upload, offset, at) = list.scratch_at(batch::TABLE)?;
     let jobs = unsafe { upload.GetGPUVirtualAddress() } + offset;
-    let signature = (&true)
-        .then(|| crate::draw::host_signature(2, 12))
-        .flatten();
+    let signature = crate::draw::host_signature(2, 12);
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.

@@ -67,7 +67,9 @@ pub(crate) fn hdr_on() -> bool {
 /// The display's tone-mapping luminance told to the title, in nits:
 /// least, most, most over the whole frame (`VICTORY_HDR_NITS`, 1000, the
 /// most; `VICTORY_HDR_FULL_NITS`, the same, the whole frame;
-/// `VICTORY_HDR_MIN_NITS`, 0).
+/// `VICTORY_HDR_MIN_NITS`, 0). A peak of 0 or of no finite number is not a
+/// display: `victory_gpu` reads the same two variables by the same rule, and
+/// presents 1000 nits of metadata when they are refused here.
 pub(crate) fn hdr_nits() -> [f32; 3] {
     let get = |name: &str, or: f32| {
         std::env::var(name)
@@ -76,11 +78,18 @@ pub(crate) fn hdr_nits() -> [f32; 3] {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(or)
     };
-    let most = get("VICTORY_HDR_NITS", 1000.0);
+    let peak = |name: &str, or: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(or)
+    };
+    let most = peak("VICTORY_HDR_NITS", 1000.0);
     [
         get("VICTORY_HDR_MIN_NITS", 0.0),
         most,
-        get("VICTORY_HDR_FULL_NITS", most),
+        peak("VICTORY_HDR_FULL_NITS", most),
     ]
 }
 

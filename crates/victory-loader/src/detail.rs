@@ -35,6 +35,7 @@
 //! ships) culls small objects sooner the higher it is. `vehicleLodBias`
 //! (0.0) picks lower vehicle models the higher it is.
 
+#[cfg(windows)]
 use crate::frame_rate::Patched;
 use crate::resolution::Site;
 
@@ -323,7 +324,7 @@ pub(crate) fn asked_lod_scale() -> Option<f32> {
     asked("VICTORY_LOD_SCALE", 0.05..=1.0)
 }
 
-/// `VICTORY_SMALL_CULL=<t>`, 0.25 to 16 (the title's own 1.0; Hydra's
+/// `VICTORY_SMALL_CULL=<t>`, 0.25 to 128 (the title's own 1.0; Hydra's
 /// preset: 2.5, then 3.5).
 pub(crate) fn asked_small_cull() -> Option<f32> {
     asked("VICTORY_SMALL_CULL", 0.25..=128.0)
@@ -616,7 +617,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(scale) = std::env::var("VICTORY_WORLD_DIST_SCALE")
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|s| s.is_finite() && (0.05..1.0).contains(s))
+        .filter(|s| s.is_finite() && (0.05..=1.0).contains(s))
     {
         let table_disp =
             (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + 26) as i64) as i32;

@@ -272,6 +272,15 @@ pub fn run(
     if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
+    // So are the containers these two write: the title's own `.cdxil` bytes.
+    if let Some(spec) = std::env::var("VICTORY_DUMP_MATCH").ok().as_deref()
+        && let Some((dir, _)) = spec.split_once(';')
+    {
+        victory_core::ensure_outside_repo(Path::new(dir))?;
+    }
+    if let Some(dir) = std::env::var_os("VICTORY_FAIL_DUMP") {
+        victory_core::ensure_outside_repo(Path::new(&dir))?;
+    }
     let paths = crate::default_paths(paths)?;
     let host_caps = if pipelines {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
@@ -1065,5 +1074,33 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// `VICTORY_DUMP_MATCH` and `VICTORY_FAIL_DUMP` write the title's
+    /// containers as well, so a directory in the repo is refused for them too.
+    #[test]
+    fn dump_destinations_inside_repo_are_refused() {
+        let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
+        let repo = env!("CARGO_MANIFEST_DIR");
+        for name in ["VICTORY_DUMP_MATCH", "VICTORY_FAIL_DUMP"] {
+            let value = if name == "VICTORY_DUMP_MATCH" {
+                format!("{repo};main#0x1a2b")
+            } else {
+                repo.to_owned()
+            };
+            // SAFETY: this test is the only one that touches these two.
+            unsafe { std::env::set_var(name, value) };
+            let err = super::run(vec![missing.clone()], false, false, false, Some(1), None)
+                .expect_err("a dump directory in the repo must be refused");
+            // SAFETY: as above; unset so the next round starts clean.
+            unsafe { std::env::remove_var(name) };
+            assert!(
+                matches!(
+                    err.downcast_ref(),
+                    Some(victory_core::PolicyError::InsideRepo { .. })
+                ),
+                "{name}: {err}"
+            );
+        }
     }
 }

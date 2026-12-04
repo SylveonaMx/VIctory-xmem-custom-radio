@@ -12,6 +12,7 @@
 //! heap, so a smaller one can mean more reloading, late or blurry textures, or
 //! problems Series S does not have.
 
+#[cfg(windows)]
 use crate::frame_rate::Patched;
 use crate::resolution::Site;
 

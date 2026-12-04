@@ -22,7 +22,7 @@ if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
       # Based on run.conf.default: its settings come commented out, so nothing
       # changes until a line is uncommented.
       {
-        echo "GAME=$GAME"
+        printf 'GAME=%q\n' "$GAME"
         echo
         sed -E 's/^([A-Za-z0-9_]+=)/#\1/' "$root/run.conf.default" 2>/dev/null
       } > "$root/run.conf"
@@ -185,7 +185,7 @@ if [ "$mode" = play ]; then
   gtt=$(awk '{if($1>m)m=$1} END{if(m>0)print int(m/1048576)}' /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null)
   if [ -n "$gtt" ] && (( gtt < 10240 )); then
     echo "warning: GPU GTT is ${gtt} MiB (Linux defaults to 50% of RAM); below 10240 MiB the driver runs out of submission memory (0x887A0005)."
-    echo "         Add amdgpu.gttsize=12288 ttm.pages_limit=3145728 to your kernel command line and reboot."
+    echo "         Add amdgpu.gttsize=11264 ttm.pages_limit=3145728 to your kernel command line and reboot."
   fi
 fi
 # The title's memory is the card driver's own (TTM pages), which the MemoryMax
