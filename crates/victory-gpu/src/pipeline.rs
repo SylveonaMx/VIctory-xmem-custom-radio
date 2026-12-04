@@ -346,10 +346,38 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineGate {
+    Ready,
+    Wait,
+    Off,
+}
+
+#[cfg(any(windows, test))]
+fn eval_builder_gate(states: impl IntoIterator<Item = (bool, bool)>) -> PipelineGate {
+    let mut missing = false;
+    for (ready, failed) in states {
+        if !ready {
+            if failed {
+                return PipelineGate::Off;
+            }
+            missing = true;
+        }
+    }
+    if missing {
+        PipelineGate::Wait
+    } else {
+        PipelineGate::Ready
+    }
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
+    use std::time::{Duration, Instant};
+
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
         return false;
@@ -361,29 +389,67 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b
+    for p in &b.pipelines {
+        make::queue(p);
+    }
+    // Share one wait budget across all unmade builder pipelines instead of waiting sequentially per stage.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let states: Vec<(bool, bool)> = b
         .pipelines
         .iter()
-        .filter(|p| !make::now(p))
-        .map(|p| make::hashes(p))
+        .map(|p| {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            let ready = make::now_within(p, budget);
+            (ready, !ready && make::failed(p))
+        })
         .collect();
-    if !missing.is_empty() {
-        b.off = b.pipelines.len();
-        tracing::warn!(
-            missing = missing.len(),
-            of = b.pipelines.len(),
-            which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
-        );
-        return false;
+    match eval_builder_gate(states) {
+        PipelineGate::Ready => {
+            b.off = 0;
+            tracing::info!(
+                pipelines = b.pipelines.len(),
+                "the ray-tracing structure builder runs: all of its programs have host pipelines"
+            );
+            b.whole = true;
+            true
+        }
+        PipelineGate::Off => {
+            let missing: Vec<String> = b
+                .pipelines
+                .iter()
+                .filter(|p| make::failed(p))
+                .map(|p| make::hashes(p))
+                .collect();
+            b.off = b.pipelines.len();
+            tracing::warn!(
+                missing = missing.len(),
+                of = b.pipelines.len(),
+                which = ?missing,
+                "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
+            );
+            false
+        }
+        PipelineGate::Wait => {
+            let missing: Vec<String> = b
+                .pipelines
+                .iter()
+                .filter(|p| !make::now_within(p, Duration::ZERO))
+                .map(|p| make::hashes(p))
+                .collect();
+            b.rests = crate::frame::current() + 2;
+            static WAITING_LOG: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            if WAITING_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                tracing::info!(
+                    missing = missing.len(),
+                    of = b.pipelines.len(),
+                    which = ?missing,
+                    "the ray-tracing structure builder waits for host pipelines still compiling"
+                );
+            }
+            false
+        }
     }
-    b.off = 0;
-    tracing::info!(
-        pipelines = b.pipelines.len(),
-        "the ray-tracing structure builder runs: all of its programs have host pipelines"
-    );
-    b.whole = true;
-    true
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -1175,5 +1241,21 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[test]
+    fn builder_gate_waits_for_compiling_pipelines_and_stops_on_failure() {
+        assert_eq!(
+            eval_builder_gate([(true, false), (true, false)]),
+            PipelineGate::Ready
+        );
+        assert_eq!(
+            eval_builder_gate([(true, false), (false, false), (true, false)]),
+            PipelineGate::Wait
+        );
+        assert_eq!(
+            eval_builder_gate([(true, false), (false, false), (false, true)]),
+            PipelineGate::Off
+        );
     }
 }

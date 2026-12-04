@@ -827,11 +827,12 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
+        let mut sweep_pages = Vec::new();
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
             if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+                sweep_pages.push(page);
             } else {
                 self.order.swap_remove(self.sweep);
                 if self.order.is_empty() {
@@ -839,6 +840,7 @@ impl Memory {
                 }
             }
         }
+        visit_contiguous_pages(&mut sweep_pages, |first, end| self.bring(first, end));
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
             let address = self.packed_order[self.packed_sweep];
@@ -1093,26 +1095,19 @@ impl Memory {
         let mut pages = Vec::new();
         #[cfg(feature = "diagnostics")]
         let mut tagged: Vec<(u64, u32)> = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing,
-            // a number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
+        // SAFETY: `self.faults.1` points to `MEMORY_FAULTS` mapped dwords (plus tag words when `diagnostics` is on).
+        unsafe {
+            take_fault_slots(self.faults.1, MEMORY_FAULTS as usize, |i, page| {
                 pages.push(u64::from(page));
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
                 #[cfg(feature = "diagnostics")]
                 if victory_shader::emit::loop_probe::tags() {
                     use victory_shader::emit::loop_probe::{BASE, TAGS};
-                    // SAFETY: inside the faults' mapping, which has the tags then.
-                    let tag = unsafe {
-                        self.faults.1.add((BASE + TAGS) as usize + i).read_volatile()
-                    };
+                    let tag = self.faults.1.add((BASE + TAGS) as usize + i).read_volatile();
                     tagged.push((u64::from(page), tag));
                 }
-            }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = i;
+            });
         }
         #[cfg(feature = "diagnostics")]
         if victory_shader::emit::loop_probe::tags() {
@@ -2157,5 +2152,111 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn contiguous_page_runs_coalesce_and_preserve_gaps() {
+        let mut empty = Vec::new();
+        let mut runs = Vec::new();
+        visit_contiguous_pages(&mut empty, |a, b| runs.push((a, b)));
+        assert!(runs.is_empty());
+
+        let mut pages = vec![12, 10, 11, 20, 21, 20, 5];
+        visit_contiguous_pages(&mut pages, |a, b| runs.push((a, b)));
+        assert_eq!(runs, vec![(5, 6), (10, 13), (20, 22)]);
+    }
+
+    #[test]
+    fn take_fault_slots_reads_and_clears_aligned_and_offset_buffers() {
+        #[repr(align(8))]
+        struct Aligned([u32; 17]);
+
+        let mut buf = Aligned([0; 17]);
+        for start in [0usize, 1] {
+            buf.0.fill(0);
+            buf.0[start] = 999; // slot 0 sink must be ignored
+            buf.0[start + 1] = 101;
+            buf.0[start + 4] = 104;
+            buf.0[start + 5] = 105;
+            buf.0[start + 15] = 115;
+
+            let len = 16;
+            let mut got = Vec::new();
+            // SAFETY: `buf.0[start..start + len]` is valid and initialized for reads and writes.
+            unsafe {
+                take_fault_slots(buf.0.as_mut_ptr().add(start), len, |slot, page| {
+                    got.push((slot, page));
+                });
+            }
+            assert_eq!(got, vec![(1, 101), (4, 104), (5, 105), (15, 115)]);
+            assert_eq!(buf.0[start], 999);
+            assert!(buf.0[start + 1..start + len].iter().all(|&v| v == 0));
+        }
+    }
+}
+
+/// Visits sorted contiguous page spans `[first, end)` from `pages`.
+fn visit_contiguous_pages(pages: &mut [u64], mut visit: impl FnMut(u64, u64)) {
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    let mut start = pages[0];
+    let mut end = start + 1;
+    for &page in &pages[1..] {
+        if page <= end {
+            end = end.max(page + 1);
+        } else {
+            visit(start, end);
+            start = page;
+            end = page + 1;
+        }
+    }
+    visit(start, end);
+}
+
+/// Reads and clears non-zero page faults in `1..len`, scanning aligned `u64` pairs where possible.
+///
+/// # Safety
+/// `faults` must point to `len` valid, writable `u32` slots.
+unsafe fn take_fault_slots(faults: *mut u32, len: usize, mut on_fault: impl FnMut(usize, u32)) {
+    if len <= 1 {
+        return;
+    }
+    let mut handle = |slot: usize, page: u32| {
+        if page != 0 {
+            // SAFETY: caller guarantees `slot < len` is inside the fault buffer.
+            unsafe { faults.add(slot).write_volatile(0) };
+            on_fault(slot, page);
+        }
+    };
+    let mut i = 1usize;
+    // Align to an 8-byte boundary so pair reads never straddle an unaligned pointer.
+    // SAFETY: caller guarantees `1 < len` is within `faults`.
+    if !unsafe { faults.add(i) }.cast::<u64>().is_aligned() {
+        // SAFETY: as above.
+        let page = unsafe { faults.add(i).read_volatile() };
+        handle(i, page);
+        i += 1;
+    }
+    while i + 1 < len {
+        // SAFETY: `faults.add(i)` is 8-byte aligned and slots `i..i + 2` lie within `len`.
+        let pair_ptr = unsafe { faults.add(i) }.cast::<u64>();
+        debug_assert!(pair_ptr.is_aligned());
+        // SAFETY: as above.
+        let pair = unsafe { pair_ptr.read_volatile() };
+        if pair != 0 {
+            let bytes = pair.to_ne_bytes();
+            let lo = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let hi = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            handle(i, lo);
+            handle(i + 1, hi);
+        }
+        i += 2;
+    }
+    if i < len {
+        // SAFETY: caller guarantees `i < len` is within `faults`.
+        let page = unsafe { faults.add(i).read_volatile() };
+        handle(i, page);
     }
 }

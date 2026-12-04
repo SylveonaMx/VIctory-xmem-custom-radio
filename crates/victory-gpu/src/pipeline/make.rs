@@ -411,12 +411,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// Makes `p` on this thread if it is not made yet (waiting for a worker
-/// that is making it); whether it has a host pipeline.
-pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    start(p, REQUESTED);
-    join(p, Duration::from_secs(8));
+/// Queues `p` at requested priority if it has not finished compilation yet.
+pub(crate) fn queue(p: &Arc<Pending>) {
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
+}
+
+/// Waits up to `budget` for `p` after queuing it; whether it has a host pipeline.
+pub(crate) fn now_within(p: &Arc<Pending>, budget: Duration) -> bool {
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+        if !budget.is_zero() {
+            join(p, budget);
+        }
+    }
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Whether `p` finished compilation with no host pipeline (`Some(None)`).
+pub(crate) fn failed(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
 }
 
 fn join(p: &Pending, budget: Duration) {
