@@ -53,20 +53,7 @@ impl Recording<'_> {
         if !crate::framegen::enabled() {
             return;
         }
-        let (Some(depth), Some(motion)) = (
-            crate::resource::host_copy(depth),
-            crate::resource::host_copy(motion),
-        ) else {
-            return;
-        };
-        crate::framegen::record(
-            self.0,
-            crate::framegen::Inputs {
-                depth,
-                motion,
-                frame,
-            },
-        );
+        crate::framegen::record_snapshot(self.0, depth, motion, frame);
     }
 }
 

@@ -183,6 +183,7 @@ struct Context {
     // Serializes recording and destruction for this particular temporal history.
     live: Mutex<bool>,
     first_dispatch: std::sync::Once,
+    gameplay_dispatch: std::sync::Once,
     // The FFX API requires pointers in the creation descriptor to remain
     // live through destroy, including our replacement backend.
     creation: CreateChain,
@@ -485,6 +486,7 @@ extern "C" fn ffxCreateContext(
         Arc::new(Context {
             live: Mutex::new(true),
             first_dispatch: std::sync::Once::new(),
+            gameplay_dispatch: std::sync::Once::new(),
             creation: CreateChain {
                 description: upscale,
                 _backend: backend,
@@ -728,6 +730,29 @@ fn record_dispatch(
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
+        if title.jitter != [0.0, 0.0] {
+            ctx.gameplay_dispatch.call_once(|| {
+                let inputs = frame_inputs(&title, ctx.creation.description.flags);
+                // SAFETY: if non-null, title guarantees extension header is readable.
+                let next_kind = (!title.header.next.is_null()).then(|| unsafe { (*title.header.next).kind });
+                tracing::info!(
+                    render = ?title.render_size,
+                    output = ?output_size,
+                    jitter = ?title.jitter,
+                    motion_vector_scale = ?title.motion_scale,
+                    frame_time_ms = inputs.frame_time_ms,
+                    reset = inputs.reset,
+                    camera = ?inputs.camera,
+                    create_flags = format_args!("{:#x}", ctx.creation.description.flags),
+                    dispatch_flags = format_args!("{:#x}", title.settings[9]),
+                    ?next_kind,
+                    has_exposure = !title.resources[3].resource.is_null(),
+                    has_reactive = !title.resources[4].resource.is_null(),
+                    has_transparency = !title.resources[5].resource.is_null(),
+                    "FidelityFX 4 active world dispatch parameters"
+                );
+            });
+        }
     } else {
         once!(
             warn,

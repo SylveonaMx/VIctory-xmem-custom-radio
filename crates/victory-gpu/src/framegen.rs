@@ -51,7 +51,7 @@ const PROVIDER_VERSION: u64 = 6;
 const CREATE: u64 = 0x20001;
 const CONFIGURE: u64 = 0x20002;
 const DISPATCH: u64 = 0x20003;
-const PREPARE: u64 = 0x2000c;
+const PREPARE: u64 = 0x20004;
 const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
@@ -176,10 +176,6 @@ struct Prepare {
     camera: [f32; 4],
     depth: Resource,
     motion: Resource,
-    camera_position: [f32; 3],
-    camera_up: [f32; 3],
-    camera_right: [f32; 3],
-    camera_forward: [f32; 3],
 }
 
 #[repr(C)]
@@ -226,7 +222,7 @@ const _: () = {
     assert!(size_of::<Configure>() == 144);
     assert!(offset_of!(Configure, enabled) == 56);
     assert!(offset_of!(Configure, id) == 136);
-    assert!(size_of::<Prepare>() == 232);
+    assert!(size_of::<Prepare>() == 184);
     assert!(offset_of!(Prepare, depth) == 88);
     assert!(offset_of!(Prepare, motion) == 136);
     assert!(offset_of!(Generate, color) == 24);
@@ -538,12 +534,168 @@ pub(crate) fn direct_line(seconds: f64) {
     );
 }
 
-/// An upscaled frame's depth and motion host copies, held until the
-/// present that reads them has run, and its constants.
+/// Dedicated GPU-side snapshot of an upscaled frame's depth and motion vectors,
+/// copied immediately after FSR 4 completes so subsequent post-FX / placed-alias
+/// writes before `Present` cannot alter `Prepare` inputs.
+pub(crate) struct SnapshotSlot {
+    depth: ID3D12Resource,
+    motion: ID3D12Resource,
+    depth_sig: (u32, u32, i32, u32),
+    motion_sig: (u32, u32, i32, u32),
+    busy: AtomicU32,
+}
+
+// SAFETY: D3D12 resources are free-threaded; atomics guard slot reuse.
+unsafe impl Send for SnapshotSlot {}
+// SAFETY: as above.
+unsafe impl Sync for SnapshotSlot {}
+
+pub(crate) struct SnapshotLease(Arc<SnapshotSlot>);
+
+impl Drop for SnapshotLease {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl SnapshotLease {
+    fn clone_lease(&self) -> Self {
+        self.0.busy.fetch_add(1, Ordering::AcqRel);
+        Self(self.0.clone())
+    }
+}
+
+pub(crate) enum Backing {
+    Snapshot(SnapshotLease),
+    Live {
+        depth: Arc<HostTexture>,
+        motion: Arc<HostTexture>,
+    },
+}
+
+impl Clone for Backing {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Snapshot(lease) => Self::Snapshot(lease.clone_lease()),
+            Self::Live { depth, motion } => Self::Live {
+                depth: depth.clone(),
+                motion: motion.clone(),
+            },
+        }
+    }
+}
+
+static SNAP_POOL: Mutex<Vec<Arc<SnapshotSlot>>> = Mutex::new(Vec::new());
+
+fn snapshot_resource(
+    host: &crate::host::Host,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    allow_depth: bool,
+) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let flags = if allow_depth {
+        desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    } else {
+        D3D12_RESOURCE_FLAG_NONE
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed texture matching dimensions/format in NON_PIXEL_SHADER_RESOURCE.
+    unsafe {
+        host.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Alignment: 0,
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: desc.Format,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: flags,
+                },
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut resource,
+            )
+            .ok()?;
+    }
+    resource
+}
+
+fn acquire_snapshot(
+    depth_src: &ID3D12Resource,
+    motion_src: &ID3D12Resource,
+) -> Option<Arc<SnapshotSlot>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let host = crate::host::host()?;
+    // SAFETY: live host textures held by the command list.
+    let (d_desc, m_desc) = unsafe { (depth_src.GetDesc(), motion_src.GetDesc()) };
+    if d_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || m_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d_desc.SampleDesc.Count > 1
+        || m_desc.SampleDesc.Count > 1
+    {
+        return None;
+    }
+    let d_sig = (
+        d_desc.Width as u32,
+        d_desc.Height,
+        d_desc.Format.0,
+        (d_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 as u32,
+    );
+    let m_sig = (m_desc.Width as u32, m_desc.Height, m_desc.Format.0, 0u32);
+    {
+        let mut pool = SNAP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|s| {
+            s.busy.load(Ordering::Acquire) > 0 || (s.depth_sig == d_sig && s.motion_sig == m_sig)
+        });
+        for slot in &*pool {
+            if slot.depth_sig == d_sig
+                && slot.motion_sig == m_sig
+                && slot
+                    .busy
+                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Some(slot.clone());
+            }
+        }
+        if pool.len() >= 8 {
+            return None;
+        }
+    }
+    let depth = snapshot_resource(host, &d_desc, true)?;
+    let motion = snapshot_resource(host, &m_desc, false)?;
+    let slot = Arc::new(SnapshotSlot {
+        depth,
+        motion,
+        depth_sig: d_sig,
+        motion_sig: m_sig,
+        busy: AtomicU32::new(2),
+    });
+    let mut pool = SNAP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 8 {
+        pool.push(slot.clone());
+    }
+    Some(slot)
+}
+
+/// An upscaled frame's depth and motion host copies (snapshotted at upscale
+/// time when possible), held until the present that reads them has run, and
+/// its constants.
 #[derive(Clone)]
 pub(crate) struct Inputs {
-    pub(crate) depth: Arc<HostTexture>,
-    pub(crate) motion: Arc<HostTexture>,
+    pub(crate) backing: Backing,
     pub(crate) frame: crate::external::FrameInputs,
 }
 
@@ -553,6 +705,96 @@ unsafe impl Send for Inputs {}
 unsafe impl Sync for Inputs {}
 
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+/// Captures `depth` and `motion` right after FSR 4 completes on `list` into a
+/// pooled GPU snapshot pair, then hands the inputs to the next present.
+pub(crate) fn record_snapshot(
+    list: &HostList,
+    depth_res: crate::object::This,
+    motion_res: crate::object::This,
+    frame: crate::external::FrameInputs,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (Some(depth_copy), Some(motion_copy)) = (
+        crate::resource::host_copy(depth_res),
+        crate::resource::host_copy(motion_res),
+    ) else {
+        return;
+    };
+    let backing = if let Some(slot) = acquire_snapshot(&depth_copy.texture, &motion_copy.texture) {
+        let src_state = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let read_state = HOST_NON_PIXEL_SHADER_RESOURCE;
+        crate::list::ensure_state(list, depth_res, src_state);
+        crate::list::ensure_state(list, motion_res, src_state);
+        let copy_sub0 = |dst: &ID3D12Resource, src: &ID3D12Resource| {
+            let d_loc = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed; `list.keep` holds `dst` and `src` lives through `list`.
+                pResource: unsafe { std::mem::transmute_copy(dst) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            let s_loc = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(src) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            // SAFETY: open host list, valid subresource 0 on matching dimensions/format.
+            unsafe { list.list.CopyTextureRegion(&d_loc, 0, 0, 0, &s_loc, None) };
+        };
+        let to_dest = [
+            crate::host::transition(
+                &slot.depth,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            crate::host::transition(
+                &slot.motion,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        let to_read = [
+            crate::host::transition(
+                &slot.depth,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+            crate::host::transition(
+                &slot.motion,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+        ];
+        // SAFETY: an open list; both source and snapshot textures live through it.
+        unsafe {
+            list.list.ResourceBarrier(&to_dest);
+            copy_sub0(&slot.depth, &depth_copy.texture);
+            copy_sub0(&slot.motion, &motion_copy.texture);
+            list.list.ResourceBarrier(&to_read);
+        }
+        crate::list::ensure_state(list, depth_res, read_state);
+        crate::list::ensure_state(list, motion_res, read_state);
+        list.keep(&slot.depth);
+        list.keep(&slot.motion);
+        let inputs_lease = SnapshotLease(slot.clone());
+        let gpu_guard = Mutex::new(Some(SnapshotLease(slot)));
+        list.after_gpu(move || {
+            let _ = gpu_guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        });
+        Backing::Snapshot(inputs_lease)
+    } else {
+        Backing::Live {
+            depth: depth_copy,
+            motion: motion_copy,
+        }
+    };
+    record(list, Inputs { backing, frame });
+}
 
 /// At an upscale recorded into `list`: once the list is submitted, its
 /// inputs feed the next present, which runs after it on the queue.
@@ -962,8 +1204,28 @@ impl Presentation {
         let orphaned = self.direct.as_ref().is_some_and(|d| d.pending.is_some());
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || orphaned;
         let mut barriers = Vec::new();
-        let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
-        let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+        let (depth, motion) = match &input.backing {
+            Backing::Snapshot(lease) => {
+                list.keep(&lease.0.depth);
+                list.keep(&lease.0.motion);
+                (
+                    Resource {
+                        resource: lease.0.depth.as_raw(),
+                        description: input.frame.depth_desc,
+                        state: FFX_COMPUTE_READ,
+                    },
+                    Resource {
+                        resource: lease.0.motion.as_raw(),
+                        description: input.frame.motion_desc,
+                        state: FFX_COMPUTE_READ,
+                    },
+                )
+            }
+            Backing::Live { depth, motion } => (
+                read(list, depth, input.frame.depth_desc, &mut barriers),
+                read(list, motion, input.frame.motion_desc, &mut barriers),
+            ),
+        };
         if !barriers.is_empty() {
             // SAFETY: an open list and textures the inputs hold.
             unsafe { list.list.ResourceBarrier(&barriers) };
@@ -1013,10 +1275,6 @@ impl Presentation {
             camera: input.frame.camera,
             depth,
             motion,
-            camera_position: [0.0; 3],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_forward: [0.0, 0.0, 1.0],
         };
         let code = g.context.dispatch(&mut prepare.header);
         self.held = Some(input);

@@ -636,3 +636,335 @@ fn the_titles_upscaler_runs_on_the_host() {
     }
     assert_eq!(destroy(&mut context, null()), 0);
 }
+
+#[test]
+fn frame_generation_prepare_v1_and_snapshots_work_on_the_host() {
+    let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR") else {
+        eprintln!("VICTORY_FIDELITYFX_DIR not set; skipped");
+        return;
+    };
+    let fg_path = std::path::Path::new(&dir).join("amd_fidelityfx_framegeneration_dx12.dll");
+    if !fg_path.is_file() {
+        eprintln!("no amd_fidelityfx_framegeneration_dx12.dll; skipped");
+        return;
+    }
+
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
+    };
+    use std::os::windows::ffi::OsStrExt;
+
+    let abs = std::path::absolute(&fg_path).unwrap();
+    let wide: Vec<u16> = abs.as_os_str().encode_wide().chain([0]).collect();
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    assert!(!module.is_null(), "failed to load framegen DLL");
+    let proc = |name: &std::ffi::CStr| unsafe {
+        GetProcAddress(module, name.as_ptr().cast()).unwrap() as *const c_void
+    };
+    type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
+    type DestroyFn = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+    type CallFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
+    let create: CreateFn = unsafe { std::mem::transmute(proc(c"ffxCreateContext")) };
+    let destroy: DestroyFn = unsafe { std::mem::transmute(proc(c"ffxDestroyContext")) };
+    let configure: CallFn = unsafe { std::mem::transmute(proc(c"ffxConfigure")) };
+    let query: CallFn = unsafe { std::mem::transmute(proc(c"ffxQuery")) };
+    let dispatch: CallFn = unsafe { std::mem::transmute(proc(c"ffxDispatch")) };
+
+    let host = victory_gpu::external::host_device().expect("host GPU");
+    #[repr(C)]
+    struct Versions {
+        header: Header,
+        effect: u64,
+        device: *mut c_void,
+        count: *mut u64,
+        ids: *mut u64,
+        names: *mut *const std::ffi::c_char,
+    }
+    let mut count = 0u64;
+    let mut vers = Versions {
+        header: header(4),
+        effect: 0x20001,
+        device: null_mut(),
+        count: &mut count,
+        ids: null_mut(),
+        names: null_mut(),
+    };
+    assert_eq!(unsafe { query(null_mut(), &mut vers.header) }, 0);
+    let mut ids = vec![0u64; count as usize];
+    let mut names = vec![null::<std::ffi::c_char>(); count as usize];
+    vers.ids = ids.as_mut_ptr();
+    vers.names = names.as_mut_ptr();
+    assert_eq!(unsafe { query(null_mut(), &mut vers.header) }, 0);
+    let provider_id = ids
+        .into_iter()
+        .zip(names)
+        .find(|(_, n)| {
+            !n.is_null()
+                && unsafe { std::ffi::CStr::from_ptr(*n) }
+                    .to_bytes()
+                    .starts_with(b"3.")
+        })
+        .expect("FG 3.x provider")
+        .0;
+
+    #[repr(C)]
+    struct BackendDx12 {
+        header: Header,
+        device: *mut c_void,
+    }
+    #[repr(C)]
+    struct VersionDesc {
+        header: Header,
+        version: u32,
+    }
+    #[repr(C)]
+    struct ProviderOverride {
+        header: Header,
+        id: u64,
+    }
+    #[repr(C)]
+    struct CreateFg {
+        header: Header,
+        flags: u32,
+        display: [u32; 2],
+        max_render: [u32; 2],
+        format: u32,
+    }
+    let mut backend = BackendDx12 {
+        header: header(2),
+        device: host.as_raw(),
+    };
+    let mut ver = VersionDesc {
+        header: Header {
+            kind: 0x2000e,
+            next: &mut backend.header,
+        },
+        version: (4 << 22) | 2,
+    };
+    let mut prov = ProviderOverride {
+        header: Header {
+            kind: 5,
+            next: &mut ver.header,
+        },
+        id: provider_id,
+    };
+    let mut create_fg = CreateFg {
+        header: Header {
+            kind: 0x20001,
+            next: &mut prov.header,
+        },
+        flags: 1 << 3, // inverted depth
+        display: [640, 360],
+        max_render: [320, 180],
+        format: 10, // RGBA8_UNORM
+    };
+    let mut ctx = null_mut();
+    assert_eq!(unsafe { create(&mut ctx, &mut create_fg.header, null()) }, 0);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FfxRes {
+        resource: *mut c_void,
+        description: [u32; 8],
+        state: u32,
+    }
+    #[repr(C)]
+    struct ConfigureFg {
+        header: Header,
+        swapchain: *mut c_void,
+        present_cb: *const c_void,
+        present_user: *mut c_void,
+        gen_cb: *const c_void,
+        gen_user: *mut c_void,
+        enabled: bool,
+        allow_async: bool,
+        hudless: FfxRes,
+        flags: u32,
+        only_gen: bool,
+        rect: [i32; 4],
+        id: u64,
+    }
+    let empty_res = FfxRes {
+        resource: null_mut(),
+        description: [0; 8],
+        state: 0,
+    };
+    let mut cfg = ConfigureFg {
+        header: header(0x20002),
+        swapchain: null_mut(),
+        present_cb: null(),
+        present_user: null_mut(),
+        gen_cb: null(),
+        gen_user: null_mut(),
+        enabled: true,
+        allow_async: false,
+        hudless: empty_res,
+        flags: 1 << 3, // NO_SWAPCHAIN_CONTEXT_NOTIFY
+        only_gen: false,
+        rect: [0, 0, 640, 360],
+        id: 0,
+    };
+    assert_eq!(unsafe { configure(&mut ctx, &mut cfg.header) }, 0);
+
+    let make_host_tex = |w, h, fmt, flags, init_state| -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = texture(w, h, fmt, flags);
+        let mut r = None;
+        unsafe {
+            host.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, init_state, None, &mut r)
+                .unwrap();
+        }
+        r.unwrap()
+    };
+    let depth_src = make_host_tex(320, 180, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let mv_src = make_host_tex(320, 180, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let depth_snap = make_host_tex(320, 180, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COPY_DEST);
+    let mv_snap = make_host_tex(320, 180, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    let color = make_host_tex(640, 360, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    let out = make_host_tex(640, 360, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    let queue: ID3D12CommandQueue = unsafe {
+        host.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        }).unwrap()
+    };
+    let alloc: ID3D12CommandAllocator = unsafe { host.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
+    let list: ID3D12GraphicsCommandList = unsafe { host.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap() };
+
+    let copy_sub0 = |dst: &ID3D12Resource, src: &ID3D12Resource| unsafe {
+        let d_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(dst),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let s_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(src),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&d_loc, 0, 0, 0, &s_loc, None);
+    };
+    copy_sub0(&depth_snap, &depth_src);
+    copy_sub0(&mv_snap, &mv_src);
+    let bar = |r: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            }),
+        },
+    };
+    unsafe { list.ResourceBarrier(&[bar(&depth_snap), bar(&mv_snap)]) };
+
+    #[repr(C)]
+    struct PrepareV1 {
+        header: Header,
+        id: u64,
+        flags: u32,
+        list: *mut c_void,
+        render: [u32; 2],
+        jitter: [f32; 2],
+        scale: [f32; 2],
+        time_ms: f32,
+        reset: bool,
+        camera: [f32; 4],
+        depth: FfxRes,
+        motion: FfxRes,
+    }
+    assert_eq!(size_of::<PrepareV1>(), 184);
+    let mut prep_v1 = PrepareV1 {
+        header: header(0x20004),
+        id: 0,
+        flags: 0,
+        list: list.as_raw(),
+        render: [320, 180],
+        jitter: [0.0, 0.0],
+        scale: [1.0, 1.0],
+        time_ms: 16.6,
+        reset: true,
+        camera: [1000.0, 0.1, 1.0, 1.0],
+        depth: FfxRes {
+            resource: depth_snap.as_raw(),
+            description: [2, 28, 320, 180, 1, 1, 0, 4],
+            state: 4,
+        },
+        motion: FfxRes {
+            resource: mv_snap.as_raw(),
+            description: [2, 18, 320, 180, 1, 1, 0, 0],
+            state: 4,
+        },
+    };
+    let v1_code = unsafe { dispatch(&mut ctx, &mut prep_v1.header) };
+    eprintln!("PREPARE V1 (0x20004) dispatch code = {v1_code}");
+    assert_eq!(v1_code, 0, "PrepareV1 (0x20004) rejected by FG DLL");
+
+    #[repr(C)]
+    struct GenerateFg {
+        header: Header,
+        list: *mut c_void,
+        color: FfxRes,
+        output: [FfxRes; 4],
+        count: u32,
+        reset: bool,
+        transfer: u32,
+        luminance: [f32; 2],
+        rect: [i32; 4],
+        id: u64,
+    }
+    let mut fg_gen = GenerateFg {
+        header: header(0x20003),
+        list: list.as_raw(),
+        color: FfxRes {
+            resource: color.as_raw(),
+            description: [2, 10, 640, 360, 1, 1, 0, 0],
+            state: 4 | 8,
+        },
+        output: [
+            FfxRes {
+                resource: out.as_raw(),
+                description: [2, 10, 640, 360, 1, 1, 0, 2],
+                state: 4 | 8,
+            },
+            empty_res,
+            empty_res,
+            empty_res,
+        ],
+        count: 1,
+        reset: true,
+        transfer: 0,
+        luminance: [0.0, 0.0],
+        rect: [0, 0, 640, 360],
+        id: 0,
+    };
+    let gen_code = unsafe { dispatch(&mut ctx, &mut fg_gen.header) };
+    eprintln!("GENERATE (0x20003) dispatch code = {gen_code}");
+    assert_eq!(gen_code, 0);
+
+    unsafe {
+        list.Close().unwrap();
+        let raw_list: ID3D12CommandList = list.cast().unwrap();
+        queue.ExecuteCommandLists(&[Some(raw_list)]);
+        let fence: ID3D12Fence = host.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        while fence.GetCompletedValue() < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(host.GetDeviceRemovedReason().is_ok());
+    }
+    assert_eq!(unsafe { destroy(&mut ctx, null()) }, 0);
+}
