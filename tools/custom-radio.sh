@@ -20,15 +20,23 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -219,6 +227,7 @@ def load_stations(root: Path) -> list[dict]:
             "folder": str(item.get("folder", "station_1")),
             "shuffle": bool(item.get("shuffle", False)),
             "adat_ids": adats,
+            "navidrome_playlist": str(item.get("navidrome_playlist", "")),
         })
     return stations
 
@@ -241,6 +250,8 @@ def save_stations(root: Path, stations: list[dict]) -> Path:
         lines.append(f"name = {quote_toml(st['name'])}")
         lines.append(f"folder = {quote_toml(st['folder'])}")
         lines.append(f"shuffle = {'true' if st.get('shuffle') else 'false'}")
+        if st.get("navidrome_playlist"):
+            lines.append(f"navidrome_playlist = {quote_toml(st['navidrome_playlist'])}")
         adats = st.get("adat_ids", [])
         if not adats:
             lines.append("adat_ids = []")
@@ -628,12 +639,14 @@ def cmd_import(args: argparse.Namespace) -> None:
         "folder": folder_rel,
         "shuffle": shuffle,
         "adat_ids": adats,
+        "navidrome_playlist": existing.get("navidrome_playlist", "") if existing is not None else "",
     }
     if existing is not None:
         existing.update(new_entry)
     else:
         stations.append(new_entry)
     manifest_path = save_stations(root, stations)
+    sync_library_index(root, fetch_navidrome=False)
 
     if not args.no_enable:
         set_run_conf_custom_radio(args.run_conf, True)
@@ -977,7 +990,535 @@ def cmd_list(args: argparse.Namespace) -> None:
         print(f"\n[[station]] {st['name']}")
         print(f"  folder : {st['folder']} ({len(tracks)} track(s), {format_size(total_sz)})")
         print(f"  shuffle: {st['shuffle']}")
+        if st.get("navidrome_playlist"):
+            print(f"  navi_pl: {st['navidrome_playlist']}")
         print(f"  adats  : {adats}")
+
+
+def parse_simple_kv_toml(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return tomllib.loads(text)
+    out: dict = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        k, v = (p.strip() for p in line.split("=", 1))
+        if v in ("true", "false"):
+            out[k] = v == "true"
+        elif len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            out[k] = v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            out[k] = v
+    return out
+
+
+def safe_cache_name(track_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", track_id).strip("_")
+    digest = hashlib.sha1(track_id.encode("utf-8")).hexdigest()[:8]
+    prefix = cleaned[:48] if cleaned else "track"
+    return f"{prefix}_{digest}"
+
+
+def read_opus_tags_meta(path: Path) -> tuple[str | None, str | None]:
+    """Quick best-effort reader of TITLE and ARTIST from the start of an Ogg Opus file."""
+    try:
+        data = path.read_bytes()[:16384]
+    except OSError:
+        return None, None
+    idx = data.find(b"OpusTags")
+    if idx < 0 or idx + 16 > len(data):
+        return None, None
+    pos = idx + 8
+    vendor_len = int.from_bytes(data[pos:pos + 4], "little")
+    pos += 4 + vendor_len
+    if pos + 4 > len(data):
+        return None, None
+    count = int.from_bytes(data[pos:pos + 4], "little")
+    pos += 4
+    title = None
+    artist = None
+    for _ in range(min(count, 64)):
+        if pos + 4 > len(data):
+            break
+        n = int.from_bytes(data[pos:pos + 4], "little")
+        pos += 4
+        if pos + n > len(data):
+            break
+        entry = data[pos:pos + n].decode("utf-8", errors="replace")
+        pos += n
+        if "=" in entry:
+            k, v = entry.split("=", 1)
+            kl = k.lower()
+            if kl == "title" and not title and v.strip():
+                title = v.strip()
+            elif kl == "artist" and not artist and v.strip():
+                artist = v.strip()
+    return title, artist
+
+
+def clean_track_display_title(stem: str) -> str:
+    m = re.match(r"^\d+[_\-.]+(.+)$", stem.strip())
+    rest = m.group(1) if m else stem.strip()
+    cleaned = " ".join(rest.replace("_", " ").split())
+    return cleaned or stem.strip() or "track"
+
+
+class SubsonicClient:
+    """Minimal OpenSubsonic/Navidrome REST client using Python stdlib only."""
+
+    def __init__(self, cfg: dict):
+        self.url = str(cfg.get("url", "")).strip().rstrip("/")
+        self.user = str(cfg.get("user", "")).strip()
+        self.salt = str(cfg.get("salt", "")).strip()
+        self.token = str(cfg.get("token", "")).strip()
+        self.api_key = str(cfg.get("api_key", "")).strip()
+        self.bitrate = str(cfg.get("bitrate", "192k")).strip() or "192k"
+        self.insecure = bool(cfg.get("insecure", False))
+        if not self.url:
+            raise ValueError("navidrome.toml missing 'url'")
+
+    def auth_query(self) -> list[tuple[str, str]]:
+        params = [("v", "1.16.1"), ("c", "VIctoryCustomRadio"), ("f", "json")]
+        if self.api_key:
+            params.append(("apiKey", self.api_key))
+        else:
+            params.extend([("u", self.user), ("t", self.token), ("s", self.salt)])
+        return params
+
+    def endpoint_url(self, endpoint: str, extra: dict | None = None) -> str:
+        params = self.auth_query()
+        if extra:
+            for k, v in extra.items():
+                if v is not None:
+                    params.append((str(k), str(v)))
+        return f"{self.url}/rest/{endpoint}?{urllib.parse.urlencode(params)}"
+
+    def _ssl_context(self) -> ssl.SSLContext | None:
+        if not self.url.lower().startswith("https://"):
+            return None
+        if self.insecure:
+            return ssl._create_unverified_context()
+        return ssl.create_default_context()
+
+    def get_json(self, endpoint: str, extra: dict | None = None, timeout: float = 15.0) -> dict:
+        req = urllib.request.Request(
+            self.endpoint_url(endpoint, extra),
+            headers={"User-Agent": "VIctoryCustomRadio/1.0"},
+        )
+        with urllib.request.urlopen(req, context=self._ssl_context(), timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        sub = payload.get("subsonic-response", {})
+        if sub.get("status") != "ok":
+            err = sub.get("error", {})
+            raise RuntimeError(f"Navidrome API error ({endpoint}): {err.get('message', sub)}")
+        return sub
+
+    def download_bytes(self, endpoint: str, extra: dict | None = None, timeout: float = 60.0) -> bytes:
+        req = urllib.request.Request(
+            self.endpoint_url(endpoint, extra),
+            headers={"User-Agent": "VIctoryCustomRadio/1.0"},
+        )
+        with urllib.request.urlopen(req, context=self._ssl_context(), timeout=timeout) as resp:
+            return resp.read()
+
+
+def load_navidrome_client(root: Path) -> SubsonicClient | None:
+    cfg_path = root / "navidrome.toml"
+    if not cfg_path.is_file():
+        return None
+    return SubsonicClient(parse_simple_kv_toml(cfg_path))
+
+
+def write_library_toml(root: Path, playlists: list[dict], navidrome_configured: bool) -> Path:
+    bridge_dir = root / "bridge"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines = [
+        f"updated_at = {quote_toml(now_iso)}",
+        f"navidrome_configured = {'true' if navidrome_configured else 'false'}",
+        "",
+    ]
+    for pl in playlists:
+        lines.append("[[playlists]]")
+        lines.append(f"id = {quote_toml(pl['id'])}")
+        lines.append(f"name = {quote_toml(pl['name'])}")
+        lines.append(f"kind = {quote_toml(pl['kind'])}")
+        lines.append("")
+        for tr in pl.get("tracks", []):
+            lines.append("[[playlists.tracks]]")
+            lines.append(f"id = {quote_toml(str(tr['id']))}")
+            lines.append(f"title = {quote_toml(str(tr['title']))}")
+            lines.append(f"artist = {quote_toml(str(tr.get('artist', '')))}")
+            lines.append(f"album = {quote_toml(str(tr.get('album', '')))}")
+            lines.append(f"duration_sec = {int(tr.get('duration_sec', 0))}")
+            lines.append(f"local_path = {quote_toml(str(tr.get('local_path', '')))}")
+            lines.append("")
+    fd, tmp_name = tempfile.mkstemp(prefix=".library.", suffix=".toml", dir=str(bridge_dir))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    dst = bridge_dir / "library.toml"
+    try:
+        tmp.write_text("\n".join(lines), encoding="utf-8")
+        os.replace(tmp, dst)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+    return dst
+
+
+def song_to_library_entry(song: dict) -> dict:
+    sid = str(song["id"])
+    return {
+        "id": sid,
+        "title": str(song.get("title") or sid),
+        "artist": str(song.get("artist") or ""),
+        "album": str(song.get("album") or ""),
+        "duration_sec": int(song.get("duration") or 0),
+        "local_path": f"cache/{safe_cache_name(sid)}.opus",
+    }
+
+
+def sync_library_index(root: Path, fetch_navidrome: bool = True) -> tuple[Path, list[dict]]:
+    playlists: list[dict] = []
+    for st in load_stations(root):
+        folder_rel = st["folder"]
+        folder = root / folder_rel
+        tracks: list[dict] = []
+        if folder.is_dir():
+            for p in sorted(folder.iterdir()):
+                if not p.is_file() or p.suffix.lower() not in {".opus", ".wav"}:
+                    continue
+                tag_title, tag_artist = read_opus_tags_meta(p) if p.suffix.lower() == ".opus" else (None, None)
+                rel = f"{folder_rel}/{p.name}" if folder_rel != "." else p.name
+                tracks.append({
+                    "id": f"local:{st['name']}:{p.name}",
+                    "title": tag_title or clean_track_display_title(p.stem),
+                    "artist": tag_artist or "",
+                    "album": "",
+                    "duration_sec": 0,
+                    "local_path": rel,
+                })
+        if tracks:
+            playlists.append({
+                "id": f"local:{st['name']}",
+                "name": st["name"],
+                "kind": "local",
+                "tracks": tracks,
+            })
+
+    client = load_navidrome_client(root) if fetch_navidrome else None
+    nav_ok = (root / "navidrome.toml").is_file()
+    if client is None and not fetch_navidrome:
+        for existing_pl in load_library_toml(root):
+            if existing_pl.get("kind") != "local":
+                playlists.append(existing_pl)
+    if client is not None:
+        pls_resp = client.get_json("getPlaylists.view")
+        for pl in pls_resp.get("playlists", {}).get("playlist", []):
+            pid = str(pl["id"])
+            detail = client.get_json("getPlaylist.view", {"id": pid})
+            entries = detail.get("playlist", {}).get("entry", [])
+            tracks = [song_to_library_entry(s) for s in entries]
+            if tracks:
+                playlists.append({
+                    "id": f"nd:pl:{pid}",
+                    "name": str(pl.get("name") or pid),
+                    "kind": "navidrome",
+                    "tracks": tracks,
+                })
+
+        starred_resp = client.get_json("getStarred2.view")
+        starred_songs = starred_resp.get("starred2", {}).get("song", [])
+        if starred_songs:
+            playlists.append({
+                "id": "nd:starred",
+                "name": "Starred / Favorites",
+                "kind": "starred",
+                "tracks": [song_to_library_entry(s) for s in starred_songs],
+            })
+
+        alb_resp = client.get_json("getAlbumList2.view", {"type": "newest", "size": 20})
+        for alb in alb_resp.get("albumList2", {}).get("album", []):
+            aid = str(alb["id"])
+            detail = client.get_json("getAlbum.view", {"id": aid})
+            songs = detail.get("album", {}).get("song", [])
+            if songs:
+                artist = str(alb.get("artist") or "")
+                aname = str(alb.get("name") or aid)
+                label = f"{artist} - {aname}" if artist else aname
+                playlists.append({
+                    "id": f"nd:alb:{aid}",
+                    "name": label,
+                    "kind": "album",
+                    "tracks": [song_to_library_entry(s) for s in songs],
+                })
+
+    lib_path = write_library_toml(root, playlists, nav_ok)
+    return lib_path, playlists
+
+
+def cache_navidrome_track(root: Path, client: SubsonicClient, track: dict) -> Path:
+    cache_dir = root / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tid = str(track["id"])
+    dst = cache_dir / f"{safe_cache_name(tid)}.opus"
+    if dst.is_file() and dst.stat().st_size > 128:
+        return dst
+
+    kbps = re.sub(r"[^0-9]", "", client.bitrate) or "192"
+    try:
+        raw = client.download_bytes("stream.view", {"id": tid, "format": "opus", "maxBitRate": kbps})
+    except Exception:
+        raw = client.download_bytes("stream.view", {"id": tid})
+
+    if raw.startswith(b"OggS") and b"OpusHead" in raw[:64]:
+        fd, tmp_name = tempfile.mkstemp(prefix=".cache.", suffix=".opus", dir=str(cache_dir))
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            tmp.write_bytes(raw)
+            os.replace(tmp, dst)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+        return dst
+
+    fd_in, tmp_in_name = tempfile.mkstemp(prefix=".dl.", suffix=".bin", dir=str(cache_dir))
+    os.close(fd_in)
+    fd_out, tmp_out_name = tempfile.mkstemp(prefix=".cache.", suffix=".opus", dir=str(cache_dir))
+    os.close(fd_out)
+    tmp_in = Path(tmp_in_name)
+    tmp_out = Path(tmp_out_name)
+    try:
+        tmp_in.write_bytes(raw)
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-nostdin",
+            "-i", str(tmp_in),
+            "-vn", "-ar", "48000", "-ac", "2",
+            "-c:a", "libopus", "-b:a", client.bitrate, "-vbr", "on", "-application", "audio",
+        ]
+        if track.get("title"):
+            cmd.extend(["-metadata", f"title={track['title']}"])
+        if track.get("artist"):
+            cmd.extend(["-metadata", f"artist={track['artist']}"])
+        if track.get("album"):
+            cmd.extend(["-metadata", f"album={track['album']}"])
+        cmd.append(str(tmp_out))
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"ffmpeg exited {proc.returncode}")
+        os.replace(tmp_out, dst)
+        return dst
+    finally:
+        if tmp_in.exists():
+            tmp_in.unlink()
+        if tmp_out.exists():
+            tmp_out.unlink()
+
+
+def load_library_toml(root: Path) -> list[dict]:
+    path = root / "bridge" / "library.toml"
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        return tomllib.loads(text).get("playlists", [])
+    return []
+
+
+def cmd_navidrome(args: argparse.Namespace) -> None:
+    root: Path = args.root
+    sub = args.nav_cmd
+    if sub == "setup":
+        url = (args.url or input("Navidrome URL (e.g. https://music.example.com or http://127.0.0.1:4533): ")).strip().rstrip("/")
+        user = (args.user or input("Username: ")).strip()
+        api_key = args.api_key or ""
+        salt = ""
+        token = ""
+        if not api_key:
+            password = args.password if args.password is not None else getpass.getpass("Password (never saved in plaintext): ")
+            salt = secrets.token_hex(6)
+            token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
+        cfg = {
+            "url": url,
+            "user": user,
+            "salt": salt,
+            "token": token,
+            "api_key": api_key,
+            "bitrate": args.bitrate,
+            "insecure": args.insecure,
+        }
+        client = SubsonicClient(cfg)
+        client.get_json("ping.view")
+        root.mkdir(parents=True, exist_ok=True)
+        cfg_path = root / "navidrome.toml"
+        lines = [
+            "# Navidrome / OpenSubsonic credentials (git-ignored under local/).",
+            f"url = {quote_toml(url)}",
+            f"user = {quote_toml(user)}",
+            f"salt = {quote_toml(salt)}",
+            f"token = {quote_toml(token)}",
+            f"api_key = {quote_toml(api_key)}",
+            f"bitrate = {quote_toml(args.bitrate)}",
+            f"insecure = {'true' if args.insecure else 'false'}",
+            "",
+        ]
+        cfg_path.write_text("\n".join(lines), encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+        if not args.no_enable:
+            set_run_conf_custom_radio(args.run_conf, True)
+        lib_path, playlists = sync_library_index(root, fetch_navidrome=True)
+        nd_pls = [p for p in playlists if p["kind"] != "local"]
+        print(f"Connected to {url}! Saved {cfg_path} (chmod 600).")
+        print(f"Synced {len(nd_pls)} Navidrome playlist/album group(s) -> {lib_path}")
+        return
+
+    if sub == "sync":
+        if load_navidrome_client(root) is None:
+            raise SystemExit(f"error: {root / 'navidrome.toml'} not found; run `navidrome setup` first")
+        lib_path, playlists = sync_library_index(root, fetch_navidrome=True)
+        nd_pls = [p for p in playlists if p["kind"] != "local"]
+        print(f"Synced {len(playlists)} total group(s) ({len(nd_pls)} from Navidrome) -> {lib_path}")
+        return
+
+    if sub == "list":
+        playlists = load_library_toml(root)
+        if not playlists and load_navidrome_client(root) is not None:
+            _, playlists = sync_library_index(root, fetch_navidrome=True)
+        if not playlists:
+            print("No synced playlists found. Run `./tools/custom-radio.sh navidrome setup` first.")
+            return
+        print(f"{'ID':<22} {'Kind':<10} {'Tracks':>6}  {'Name'}")
+        print("-" * 76)
+        for pl in playlists:
+            print(f"{pl['id']:<22} {pl['kind']:<10} {len(pl.get('tracks', [])):>6}  {pl['name']}")
+        return
+
+    if sub == "bind":
+        _, playlists = sync_library_index(root, fetch_navidrome=True)
+        q = args.playlist.strip().lower()
+        matches = [
+            p for p in playlists
+            if p["kind"] != "local" and (p["id"].lower() == q or p["name"].lower() == q or q in p["name"].lower())
+        ]
+        if not matches:
+            raise SystemExit(f"error: Navidrome playlist '{args.playlist}' not found (run `navidrome list`)")
+        if len(matches) > 1:
+            exact = [p for p in matches if p["id"].lower() == q or p["name"].lower() == q]
+            if len(exact) == 1:
+                matches = exact
+            else:
+                raise SystemExit(f"error: ambiguous playlist query; matches: {', '.join(p['name'] for p in matches)}")
+        picked_pl = matches[0]
+
+        stations = load_stations(root)
+        st = next((s for s in stations if s["name"] == args.station), None)
+        adats = parse_adat_args(args.adat) if args.adat else []
+        if args.last:
+            events = parse_log_events(args.log)
+            cand = [e for e in events if e["blocks"] is None or e["blocks"] >= 3]
+            if not cand:
+                raise SystemExit(f"error: no radio ADAT stream found in {args.log}")
+            if cand[-1]["adat_id"] not in adats:
+                adats.append(cand[-1]["adat_id"])
+        if st is None:
+            folder = "station_1" if args.station == "custom_1" else sanitize_slug(args.station)
+            (root / folder).mkdir(parents=True, exist_ok=True)
+            st = {
+                "name": args.station,
+                "folder": folder,
+                "shuffle": bool(args.shuffle) if args.shuffle is not None else False,
+                "adat_ids": adats,
+                "navidrome_playlist": picked_pl["id"],
+            }
+            stations.append(st)
+        else:
+            st["navidrome_playlist"] = picked_pl["id"]
+            if args.shuffle is not None:
+                st["shuffle"] = bool(args.shuffle)
+            for a in adats:
+                if a not in st["adat_ids"]:
+                    st["adat_ids"].append(a)
+        save_stations(root, stations)
+        client = load_navidrome_client(root)
+        if client is not None and picked_pl.get("tracks"):
+            first = picked_pl["tracks"][0]
+            print(f"Pre-caching first track: {first['title']}...")
+            cache_navidrome_track(root, client, first)
+        print(f"Bound Navidrome '{picked_pl['name']}' ({picked_pl['id']}) -> station '{st['name']}'.")
+
+
+def cmd_bridge(args: argparse.Namespace) -> None:
+    root: Path = args.root
+    client = load_navidrome_client(root)
+    if client is None:
+        return
+    try:
+        _, playlists = sync_library_index(root, fetch_navidrome=True)
+    except Exception as exc:
+        print(f"bridge sync warning: {exc}", file=sys.stderr)
+        playlists = load_library_toml(root)
+
+    by_id: dict[str, dict] = {}
+    for pl in playlists:
+        for tr in pl.get("tracks", []):
+            by_id[str(tr["id"])] = tr
+
+    # Pre-cache first 2 tracks for any station mapped directly to a Navidrome playlist.
+    for st in load_stations(root):
+        pid = st.get("navidrome_playlist", "")
+        if not pid:
+            continue
+        pl = next((p for p in playlists if p["id"] == pid), None)
+        if pl:
+            for tr in pl.get("tracks", [])[:2]:
+                try:
+                    cache_navidrome_track(root, client, tr)
+                except Exception as exc:
+                    print(f"bridge pre-cache warning ({tr['id']}): {exc}", file=sys.stderr)
+
+    req_path = root / "bridge" / "request.toml"
+    last_seq = -1
+    poll_s = max(0.02, args.poll_ms / 1000.0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        while True:
+            if args.parent_pid and not Path(f"/proc/{args.parent_pid}").exists():
+                break
+            if req_path.is_file():
+                try:
+                    req = parse_simple_kv_toml(req_path)
+                    seq = int(req.get("seq", 0))
+                    if seq != last_seq:
+                        last_seq = seq
+                        if req.get("sync_library"):
+                            _, playlists = sync_library_index(root, fetch_navidrome=True)
+                            by_id = {
+                                str(tr["id"]): tr
+                                for pl in playlists
+                                for tr in pl.get("tracks", [])
+                            }
+                        raw_ids = req.get("track_ids", [])
+                        if isinstance(raw_ids, str):
+                            raw_ids = [raw_ids]
+                        futs = []
+                        for tid in raw_ids:
+                            tr = by_id.get(str(tid))
+                            if tr is not None:
+                                futs.append(pool.submit(cache_navidrome_track, root, client, tr))
+                        for fut in as_completed(futs):
+                            try:
+                                fut.result()
+                            except Exception as exc:
+                                print(f"bridge track error: {exc}", file=sys.stderr)
+                except Exception as exc:
+                    print(f"bridge request parse warning: {exc}", file=sys.stderr)
+            if args.once:
+                break
+            time.sleep(poll_s)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1051,6 +1592,33 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("enable", help="set VICTORY_CUSTOM_RADIO=1 in run.conf")
     sub.add_parser("disable", help="set VICTORY_CUSTOM_RADIO=0 in run.conf")
 
+    nav = sub.add_parser("navidrome", help="connect a self-hosted Navidrome / OpenSubsonic music server")
+    nav_sub = nav.add_subparsers(dest="nav_cmd", required=True)
+    nav_set = nav_sub.add_parser("setup", help="save server URL/credentials and sync playlists")
+    nav_set.add_argument("--url", help="server base URL (e.g. https://music.example.com)")
+    nav_set.add_argument("--user", help="username")
+    nav_set.add_argument("--password", help="password (stored as salted MD5 token only)")
+    nav_set.add_argument("--api-key", help="OpenSubsonic apiKey (optional alternative to user/password)")
+    nav_set.add_argument("--bitrate", default="192k", help="Opus bitrate target (default: 192k)")
+    nav_set.add_argument("--insecure", action="store_true", help="allow self-signed HTTPS certs")
+    nav_set.add_argument("--no-enable", action="store_true", help="do not modify run.conf")
+
+    nav_sub.add_parser("sync", help="refresh library.toml from Navidrome + local stations")
+    nav_sub.add_parser("list", help="list synced playlists and albums")
+    nav_bnd = nav_sub.add_parser("bind", help="bind a Navidrome playlist directly to a radio station")
+    nav_bnd.add_argument("playlist", help="Navidrome playlist name or ID")
+    nav_bnd.add_argument("--station", default="custom_1", help="station name in stations.toml (default: custom_1)")
+    nav_bnd.add_argument("--adat", nargs="*", default=[], help="ADAT hex ID(s) or '*'")
+    nav_bnd.add_argument("--last", action="store_true", help="also bind the most recent radio ADAT ID from last.log")
+    nav_bnd.add_argument("--log", type=Path, default=default_log_path(), help="log file used by --last")
+    nav_bnd.add_argument("--shuffle", dest="shuffle", action="store_true", default=None, help="enable shuffle")
+    nav_bnd.add_argument("--no-shuffle", dest="shuffle", action="store_false", help="disable shuffle")
+
+    br = sub.add_parser("bridge", help="run background Navidrome stream-cache daemon (used by run.sh)")
+    br.add_argument("--once", action="store_true", help="sync and handle one request cycle then exit")
+    br.add_argument("--poll-ms", type=int, default=60, help="request poll interval in ms (default: 60)")
+    br.add_argument("--parent-pid", type=int, default=0, help="exit when this parent PID terminates")
+
     return p
 
 
@@ -1077,6 +1645,10 @@ def main() -> None:
     elif args.cmd == "disable":
         set_run_conf_custom_radio(args.run_conf, False)
         print(f"Disabled VICTORY_CUSTOM_RADIO=0 in {args.run_conf}")
+    elif args.cmd == "navidrome":
+        cmd_navidrome(args)
+    elif args.cmd == "bridge":
+        cmd_bridge(args)
 
 
 if __name__ == "__main__":

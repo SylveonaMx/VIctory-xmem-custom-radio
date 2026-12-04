@@ -38,9 +38,9 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F4, VK_F10,
-    VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SUBTRACT, VK_UP,
+    GetAsyncKeyState, VK_ADD, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F4,
+    VK_F7, VK_F8, VK_F10, VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -68,6 +68,17 @@ const NOTICE_SIZE: (u32, u32) = (360, 82);
 /// Custom radio Now Playing box shown while tuned to a mapped custom station.
 const MODE_RADIO: u8 = 6;
 const RADIO_SIZE: (u32, u32) = (360, 56);
+/// Symfonium-style interactive Music Player drawer (`F7`).
+const MODE_PLAYER: u8 = 7;
+const PLAYER_WIDE: u32 = 660;
+const PLAYER_ROWS: usize = 16;
+const PLAYER_HEAD: u32 = 62;
+const PLAYER_ROW: u32 = 15;
+const PLAYER_FOOT: u32 = 34;
+const PLAYER_SIZE: (u32, u32) = (
+    PLAYER_WIDE,
+    PLAYER_HEAD + PLAYER_ROW * PLAYER_ROWS as u32 + PLAYER_FOOT,
+);
 /// Width in units, and the most setting rows shown at once (more scroll).
 const MENU_WIDE: u32 = 660;
 const MENU_ROWS: usize = 22;
@@ -317,6 +328,230 @@ fn menu_open() -> bool {
     MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+struct PlayerUi {
+    root: std::path::PathBuf,
+    library: radio::LibraryIndex,
+    lib_mtime: Option<std::time::SystemTime>,
+    last_check: Instant,
+    open_playlist: Option<usize>,
+    selected: usize,
+}
+
+impl PlayerUi {
+    fn read_lib_mtime(root: &std::path::Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(root.join("bridge").join("library.toml"))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    fn open() -> Self {
+        let root = radio::radio_root();
+        let library = radio::load_library(&root).unwrap_or_default();
+        let lib_mtime = Self::read_lib_mtime(&root);
+        PlayerUi {
+            root,
+            library,
+            lib_mtime,
+            last_check: Instant::now(),
+            open_playlist: None,
+            selected: 0,
+        }
+    }
+
+    fn reload(&mut self) {
+        self.library = radio::load_library(&self.root).unwrap_or_default();
+        self.lib_mtime = Self::read_lib_mtime(&self.root);
+        if let Some(idx) = self.open_playlist
+            && idx >= self.library.playlists.len()
+        {
+            self.open_playlist = None;
+        }
+        self.clamp_selected();
+    }
+
+    fn check_refresh(&mut self) -> bool {
+        if self.last_check.elapsed() < Duration::from_millis(500) {
+            return false;
+        }
+        self.last_check = Instant::now();
+        let mtime = Self::read_lib_mtime(&self.root);
+        if mtime != self.lib_mtime {
+            self.reload();
+            return true;
+        }
+        false
+    }
+
+    fn row_count(&self) -> usize {
+        if let Some(pl_idx) = self.open_playlist {
+            self.library
+                .playlists
+                .get(pl_idx)
+                .map_or(1, |pl| 1 + pl.tracks.len())
+        } else {
+            5 + self.library.playlists.len()
+        }
+    }
+
+    fn clamp_selected(&mut self) {
+        let n = self.row_count();
+        self.selected = if n == 0 { 0 } else { self.selected.min(n - 1) };
+    }
+
+    fn up(&mut self) {
+        let n = self.row_count();
+        if n > 0 {
+            self.selected = if self.selected == 0 { n - 1 } else { self.selected - 1 };
+        }
+    }
+
+    fn down(&mut self) {
+        let n = self.row_count();
+        if n > 0 {
+            self.selected = (self.selected + 1) % n;
+        }
+    }
+
+    fn back(&mut self) -> bool {
+        if self.open_playlist.take().is_some() {
+            self.selected = 5;
+            self.clamp_selected();
+            return true;
+        }
+        false
+    }
+
+    fn activate(&mut self) {
+        if let Some(pl_idx) = self.open_playlist {
+            if self.selected == 0 {
+                self.back();
+                return;
+            }
+            let tr_idx = self.selected - 1;
+            if let Some(pl) = self.library.playlists.get(pl_idx)
+                && tr_idx < pl.tracks.len()
+            {
+                let mut ids = Vec::new();
+                for offset in 0..=2 {
+                    let i = (tr_idx + offset) % pl.tracks.len();
+                    let tid = &pl.tracks[i].id;
+                    if !tid.starts_with("local:") && !ids.contains(tid) {
+                        ids.push(tid.clone());
+                    }
+                }
+                if !ids.is_empty() {
+                    let _ = radio::write_bridge_request(&self.root, &ids, false);
+                }
+                radio::push_action(radio::PlayerAction::PlayPlaylistTrack {
+                    playlist_id: pl.id.clone(),
+                    track_idx: tr_idx,
+                });
+            }
+            return;
+        }
+
+        match self.selected {
+            0 => radio::push_action(radio::PlayerAction::TogglePause),
+            1 => radio::push_action(radio::PlayerAction::Next),
+            2 => radio::push_action(radio::PlayerAction::Prev),
+            3 => radio::push_action(radio::PlayerAction::ToggleShuffle),
+            4 => {
+                radio::push_action(radio::PlayerAction::ReloadLibrary);
+                let _ = radio::write_bridge_request(&self.root, &[], true);
+                self.reload();
+            }
+            row => {
+                let pl_idx = row - 5;
+                if pl_idx < self.library.playlists.len() {
+                    self.open_playlist = Some(pl_idx);
+                    self.selected = usize::from(!self.library.playlists[pl_idx].tracks.is_empty());
+                }
+            }
+        }
+    }
+}
+
+static PLAYER_UI: std::sync::Mutex<Option<PlayerUi>> = std::sync::Mutex::new(None);
+static PLAYER_UI_CHANGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn player_open() -> bool {
+    PLAYER_UI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+#[derive(Default)]
+struct PlayerKeys {
+    held: u16,
+}
+
+impl PlayerKeys {
+    fn poll(&mut self) {
+        if !foreground_is_ours() {
+            self.held = 0;
+            return;
+        }
+        const KEYS: [u16; 9] = [
+            VK_F7, VK_F8, VK_ESCAPE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK,
+        ];
+        let mut held = 0u16;
+        for (i, &vk) in KEYS.iter().enumerate() {
+            if key_down(vk) {
+                held |= 1 << i;
+            }
+        }
+        let pressed = held & !self.held;
+        self.held = held;
+        if pressed == 0 {
+            return;
+        }
+
+        // F8 always skips tracks immediately (Shift+F8 goes previous), even when closed.
+        if pressed & (1 << 1) != 0 {
+            if key_down(VK_SHIFT) {
+                radio::push_action(radio::PlayerAction::Prev);
+            } else {
+                radio::push_action(radio::PlayerAction::Next);
+            }
+        }
+
+        if menu_open() {
+            return;
+        }
+
+        let mut guard = PLAYER_UI.lock().unwrap_or_else(|e| e.into_inner());
+        let open = guard.is_some();
+        let f7 = pressed & (1 << 0) != 0;
+        let esc = pressed & (1 << 2) != 0;
+
+        if f7 {
+            *guard = if open { None } else { Some(PlayerUi::open()) };
+            PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
+            return;
+        }
+        let Some(ui) = guard.as_mut() else {
+            return;
+        };
+        if esc {
+            *guard = None;
+            PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
+            return;
+        }
+        if pressed & (1 << 3) != 0 {
+            ui.up();
+        } else if pressed & (1 << 4) != 0 {
+            ui.down();
+        } else if pressed & ((1 << 5) | (1 << 8)) != 0 {
+            ui.back();
+        } else if pressed & ((1 << 6) | (1 << 7)) != 0 {
+            ui.activate();
+        }
+        PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
 fn menu_file() -> Option<std::path::PathBuf> {
     std::env::var_os("VICTORY_MENU_FILE").map(Into::into)
 }
@@ -379,6 +614,9 @@ impl MenuKeys {
         let open = guard.is_some();
         let toggled = pressed & 1 != 0 || (open && pressed & 2 != 0);
         if toggled {
+            if !open {
+                *PLAYER_UI.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             menu::set_open(!open);
         }
         if toggled {
@@ -1636,14 +1874,185 @@ impl GdiSurface {
             },
             COL_BG,
         );
-        self.fill_rect(0, 0, wide, 2, COL_CYAN);
+        let accent = if info.paused || info.buffering {
+            COL_AMBER
+        } else {
+            COL_CYAN
+        };
+        let label = if info.buffering {
+            "BUFFERING"
+        } else if info.paused {
+            "PAUSED"
+        } else {
+            "NOW PLAYING"
+        };
+        self.fill_rect(0, 0, wide, 2, accent);
         let room = wide - 18;
-        let head = format!("NOW PLAYING  |  {}", info.station);
-        self.text(self.font_reg, 9, 6, room, &head, COL_CYAN);
+        let head = format!("{label}  |  {}", info.station);
+        self.text(self.font_reg, 9, 6, room, &head, accent);
         self.text(self.font_bold, 9, 21, room, &info.title, COL_TEXT);
         if !info.artist.is_empty() {
             self.text(self.font_reg, 9, 36, room, &info.artist, COL_DIM);
         }
+    }
+
+    /// Interactive Symfonium-style Music Player overlay (`F7`).
+    fn paint_player(&self, ui: &PlayerUi, st: &radio::PlayerStatus) {
+        let wide = PLAYER_WIDE as i32;
+        self.fill_px(
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.w as i32,
+                bottom: self.h as i32,
+            },
+            COL_BG,
+        );
+        self.fill_rect(0, 0, wide, 2, COL_CYAN);
+        self.text(self.font_head, 9, 6, 300, "Music Player", COL_TEXT);
+
+        let badge = if !st.enabled {
+            ("OFFLINE".to_owned(), COL_DIM)
+        } else if st.buffering {
+            (format!("BUFFERING | {}", st.active_station), COL_AMBER)
+        } else if st.paused {
+            (format!("PAUSED | {}", st.active_station), COL_AMBER)
+        } else {
+            (format!("PLAYING | {}", st.active_station), COL_GREEN)
+        };
+        self.text(self.font_bold, 340, 8, wide - 350, &badge.0, badge.1);
+
+        let now_line = if st.track_title.is_empty() {
+            "Tune a mapped custom radio station in-game, or queue a track below.".to_owned()
+        } else if st.track_artist.is_empty() {
+            format!("{}  ({}/{})", st.track_title, st.queue_pos + 1, st.queue_len)
+        } else {
+            format!(
+                "{} — {}  ({}/{})",
+                st.track_artist,
+                st.track_title,
+                st.queue_pos + 1,
+                st.queue_len
+            )
+        };
+        self.text(self.font_reg, 9, 26, wide - 18, &now_line, COL_CYAN);
+        let sub_line = if let Some(pl_idx) = ui.open_playlist
+            && let Some(pl) = ui.library.playlists.get(pl_idx)
+        {
+            format!("Browsing: {} ({} track(s))", pl.name, pl.tracks.len())
+        } else if ui.library.navidrome_configured {
+            format!(
+                "Library: {} playlist/album group(s) (Navidrome connected)",
+                ui.library.playlists.len()
+            )
+        } else {
+            format!(
+                "Library: {} local station(s) (run `./tools/custom-radio.sh navidrome setup` for Navidrome)",
+                ui.library.playlists.len()
+            )
+        };
+        self.text(self.font_reg, 9, 41, wide - 18, &sub_line, COL_DIM);
+        self.fill_rect(9, PLAYER_HEAD as i32 - 3, wide - 9, PLAYER_HEAD as i32 - 2, COL_RULE);
+
+        let total = ui.row_count();
+        let shown = total.min(PLAYER_ROWS);
+        let first = ui
+            .selected
+            .saturating_sub(shown.saturating_sub(1))
+            .min(total.saturating_sub(shown));
+        let mut y = PLAYER_HEAD as i32;
+
+        for row in first..first + shown {
+            let chosen = row == ui.selected;
+            if chosen {
+                self.fill_rect(3, y - 1, wide - 3, y + 14, COL_TRACK);
+                self.text(self.font_bold, 6, y, 10, ">", COL_CYAN);
+            }
+            if let Some(pl_idx) = ui.open_playlist {
+                if row == 0 {
+                    let col = if chosen { COL_AMBER } else { COL_DIM };
+                    self.text(self.font_bold, 18, y, wide - 30, ".. Back to Playlists", col);
+                } else if let Some(pl) = ui.library.playlists.get(pl_idx)
+                    && let Some(tr) = pl.tracks.get(row - 1)
+                {
+                    let is_active = st.active_playlist_id == pl.id && st.queue_pos == row - 1;
+                    let cached = !tr.local_path.is_empty() && ui.root.join(&tr.local_path).is_file();
+                    let label = if tr.artist.is_empty() {
+                        format!("{:02}. {}", row, tr.title)
+                    } else {
+                        format!("{:02}. {} — {}", row, tr.title, tr.artist)
+                    };
+                    let tag = if is_active {
+                        ("[Playing]", COL_GREEN)
+                    } else if tr.id.starts_with("local:") {
+                        ("[Local]", COL_DIM)
+                    } else if cached {
+                        ("[Cached]", COL_GREEN)
+                    } else {
+                        ("[Stream]", COL_CYAN)
+                    };
+                    let lcol = if chosen || is_active { COL_TEXT } else { COL_DIM };
+                    self.text(self.font_reg, 18, y, wide - 130, &label, lcol);
+                    self.text(self.font_reg, wide - 102, y, 92, tag.0, tag.1);
+                }
+            } else if row < 5 {
+                let shuffle_tag = if st.shuffle { "ON" } else { "OFF" };
+                let pause_lbl = if st.paused {
+                    "Resume Playback"
+                } else {
+                    "Pause Playback"
+                };
+                let action_lbl = match row {
+                    0 => pause_lbl,
+                    1 => "Next Track  (F8)",
+                    2 => "Previous Track  (Shift+F8)",
+                    3 => {
+                        if st.shuffle {
+                            "Shuffle: ON"
+                        } else {
+                            "Shuffle: OFF"
+                        }
+                    }
+                    _ => "Refresh Navidrome Library",
+                };
+                let col = if chosen { COL_AMBER } else { COL_CYAN };
+                self.text(self.font_bold, 18, y, 360, action_lbl, col);
+                if row == 3 {
+                    self.text(self.font_reg, wide - 102, y, 92, shuffle_tag, COL_GREEN);
+                }
+            } else if let Some(pl) = ui.library.playlists.get(row - 5) {
+                let is_active = st.active_playlist_id == pl.id;
+                let col = if chosen || is_active { COL_TEXT } else { COL_DIM };
+                let kind_tag = match pl.kind.as_str() {
+                    "navidrome" => "[Navidrome]",
+                    "starred" => "[Starred]",
+                    "album" => "[Album]",
+                    _ => "[Local]",
+                };
+                self.text(self.font_reg, 18, y, wide - 210, &pl.name, col);
+                let count_str = format!("{} {}t", kind_tag, pl.tracks.len());
+                self.text(
+                    self.font_reg,
+                    wide - 180,
+                    y,
+                    170,
+                    &count_str,
+                    if is_active { COL_GREEN } else { COL_CYAN },
+                );
+            }
+            y += PLAYER_ROW as i32;
+        }
+
+        let fy = (PLAYER_HEAD + PLAYER_ROW * PLAYER_ROWS as u32) as i32;
+        self.fill_rect(9, fy + 3, wide - 9, fy + 4, COL_RULE);
+        self.text(
+            self.font_reg,
+            9,
+            fy + 10,
+            wide - 18,
+            "Up/Down select   Enter/Right play or open   Left/Back return   F8 skip   F7/Esc close",
+            COL_DIM,
+        );
     }
 
     /// The settings menu: a row for each setting (scrolling past
@@ -1819,6 +2228,7 @@ impl GpuHud {
         let (wide, tall) = match mode {
             MODE_NOTICE => NOTICE_SIZE,
             MODE_RADIO => RADIO_SIZE,
+            MODE_PLAYER => PLAYER_SIZE,
             MODE_COMPACT => COMPACT_SIZE,
             MODE_FPS => FPS_SIZE,
             MODE_MENU => menu_size(
@@ -2086,8 +2496,11 @@ pub(super) struct Panel {
     notice: Option<(GpuHud, u64)>,
     /// Custom radio Now Playing box, and the last rendered track sequence.
     radio_hud: Option<(GpuHud, u64)>,
+    /// Interactive Music Player drawer (`F7`), and last rendered status seq.
+    player_hud: Option<(GpuHud, u64)>,
     keys: Hotkeys,
     menu_keys: MenuKeys,
+    player_keys: PlayerKeys,
 }
 
 impl Panel {
@@ -2113,14 +2526,17 @@ impl Panel {
             failed: None,
             notice: None,
             radio_hud: None,
+            player_hud: None,
             keys: Hotkeys::default(),
             menu_keys: MenuKeys::default(),
+            player_keys: PlayerKeys::default(),
         }
     }
 
     pub(super) fn frame(&mut self, line: bool) {
         self.keys.poll();
         self.menu_keys.poll();
+        self.player_keys.poll();
         if menu_open() {
             self.frames = 0;
             return;
@@ -2283,6 +2699,56 @@ impl Panel {
         self.draw_panel(host, list, back, size, frame, format);
         self.draw_notice(host, list, back, size, format);
         self.draw_radio(host, list, back, size, format);
+        self.draw_player(host, list, back, size, format);
+    }
+
+    /// Shows the `F7` Music Player drawer centered on screen when open.
+    fn draw_player(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        if menu_open() || !player_open() {
+            return;
+        }
+        let advance = menu_advance(width, height, PLAYER_ROWS);
+        if self
+            .player_hud
+            .as_ref()
+            .is_none_or(|(g, _)| (g.format, g.advance) != (format, advance))
+        {
+            if let Some((old, _)) = self.player_hud.take() {
+                self.retired.push((old, 0));
+            }
+            self.player_hud = GpuHud::new(host, format, MODE_PLAYER, advance).map(|g| (g, 0));
+        }
+        let Some((gpu, shown_seq)) = &mut self.player_hud else {
+            return;
+        };
+        let status = radio::player_status();
+        let mut dirty = PLAYER_UI_CHANGED.swap(false, Ordering::Relaxed);
+        let mut guard = PLAYER_UI.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ui) = guard.as_mut()
+            && ui.check_refresh()
+        {
+            dirty = true;
+        }
+        if dirty || *shown_seq != status.seq || !gpu.initialized {
+            *shown_seq = status.seq;
+            if let Some(ui) = guard.as_ref() {
+                gpu.gdi.paint_player(ui, &status);
+                gpu.upload();
+            }
+        }
+        let margin = (MARGIN * base_advance(height) + 3) / 6;
+        let draw_w = gpu.w.min(width.saturating_sub(margin as u32 * 2).max(1));
+        let draw_h = gpu.h.min(height.saturating_sub(margin as u32 * 2).max(1));
+        let x = (width.saturating_sub(draw_w) / 2) as i32;
+        let y = (height.saturating_sub(draw_h) / 2) as i32;
+        blit(gpu, host, list, back, (x, y), (draw_w, draw_h));
     }
 
     /// Shows the currently playing custom radio track while tuned in.
@@ -2294,7 +2760,7 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if menu_open() {
+        if menu_open() || player_open() {
             return;
         }
         let Some(info) = radio::current_visible() else {
@@ -2613,5 +3079,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn player_ui_navigates_playlists_and_requests_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = dir.path().join("bridge");
+        std::fs::create_dir_all(&bridge).unwrap();
+        std::fs::write(
+            bridge.join("library.toml"),
+            r#"
+navidrome_configured = true
+
+[[playlists]]
+id = "nd:pl:7"
+name = "OutRun Mix"
+kind = "navidrome"
+
+[[playlists.tracks]]
+id = "tr_1"
+title = "Sunset Strip"
+artist = "Lazer"
+local_path = "cache/tr_1.opus"
+"#,
+        )
+        .unwrap();
+
+        let library = radio::load_library(dir.path()).unwrap();
+        let mut ui = PlayerUi {
+            root: dir.path().to_path_buf(),
+            library,
+            lib_mtime: None,
+            last_check: Instant::now(),
+            open_playlist: None,
+            selected: 5,
+        };
+        assert_eq!(ui.row_count(), 6);
+        ui.activate();
+        assert_eq!(ui.open_playlist, Some(0));
+        assert_eq!(ui.selected, 1);
+
+        let _ = radio::pop_actions();
+        ui.activate();
+        let req = std::fs::read_to_string(bridge.join("request.toml")).unwrap();
+        assert!(req.contains("tr_1"));
+        assert!(matches!(
+            radio::pop_actions().as_slice(),
+            [radio::PlayerAction::PlayPlaylistTrack { playlist_id, track_idx: 0 }] if playlist_id == "nd:pl:7"
+        ));
+        assert!(ui.back());
+        assert_eq!(ui.open_playlist, None);
     }
 }

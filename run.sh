@@ -270,6 +270,13 @@ if [ "$mode" = play ] && [ -n "$gpu" ] && (( guard > 0 )); then
   guard_pid=$!
 fi
 cd "$root"
+bridge_pid=
+radio_dir=${VICTORY_CUSTOM_RADIO_DIR:-$root/local/custom_radio}
+if [ "$mode" = play ] && [ "${VICTORY_CUSTOM_RADIO:-}" = 1 ] && [ -f "$radio_dir/navidrome.toml" ]; then
+  mkdir -p "$root/local/run"
+  "$root/tools/custom-radio.sh" --root "$radio_dir" bridge --parent-pid "$$" >/dev/null 2>"$root/local/run/bridge.log" &
+  bridge_pid=$!
+fi
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;
@@ -291,6 +298,7 @@ fi
 code=$?
 # The guard watches this process, which the restart below keeps: it ends here.
 if [ -n "${guard_pid:-}" ]; then kill "$guard_pid" 2>/dev/null; fi
+if [ -n "${bridge_pid:-}" ]; then kill "$bridge_pid" 2>/dev/null; fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

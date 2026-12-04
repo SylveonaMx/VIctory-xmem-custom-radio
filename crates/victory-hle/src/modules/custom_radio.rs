@@ -11,8 +11,10 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use opus_pure::OpusDecoder;
+use victory_core::radio::{self, LibraryIndex, LibraryPlaylist, PlayerAction, PlayerStatus};
 
 const TARGET_RATE: u32 = 48_000;
 const MAX_OPUS_FRAMES: usize = 5760;
@@ -37,6 +39,7 @@ struct StationConfig {
     folder: String,
     adat_ids: Vec<String>,
     shuffle: bool,
+    navidrome_playlist: String,
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -131,6 +134,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             "name" => st.name = unquote(val),
             "folder" => st.folder = unquote(val),
             "shuffle" => st.shuffle = val == "true",
+            "navidrome_playlist" => st.navidrome_playlist = unquote(val),
             "adat_ids" => {
                 if val.contains(']') {
                     st.adat_ids = parse_string_array(val);
@@ -178,6 +182,7 @@ enum SampleFormat {
 enum TrackMeta {
     Wav(WavTrack),
     Opus(OpusTrack),
+    Remote(RemoteTrack),
 }
 
 impl TrackMeta {
@@ -185,6 +190,7 @@ impl TrackMeta {
         match self {
             TrackMeta::Wav(w) => &w.title,
             TrackMeta::Opus(o) => &o.title,
+            TrackMeta::Remote(r) => &r.title,
         }
     }
 
@@ -192,15 +198,31 @@ impl TrackMeta {
         match self {
             TrackMeta::Wav(_) => "",
             TrackMeta::Opus(o) => &o.artist,
+            TrackMeta::Remote(r) => &r.artist,
         }
     }
 
     fn sample_rate(&self) -> u32 {
         match self {
             TrackMeta::Wav(w) => w.sample_rate,
-            TrackMeta::Opus(_) => TARGET_RATE,
+            TrackMeta::Opus(_) | TrackMeta::Remote(_) => TARGET_RATE,
         }
     }
+
+    fn remote_id(&self) -> Option<&str> {
+        match self {
+            TrackMeta::Remote(r) => Some(&r.id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RemoteTrack {
+    id: String,
+    title: String,
+    artist: String,
+    path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -255,16 +277,26 @@ struct OpenOpus {
 }
 
 struct StationPlayer {
+    root: PathBuf,
     name: String,
+    playlist_id: String,
+    playlist_name: String,
     tracks: Vec<TrackMeta>,
     shuffle: bool,
+    paused: bool,
+    buffering: bool,
+    initial_pick_done: bool,
     track_idx: usize,
     rng_state: u64,
     active: Option<OpenTrack>,
+    last_req_at: Option<Instant>,
+    last_req_id: String,
 }
 
 struct Runtime {
+    root: PathBuf,
     override_all: bool,
+    library: Mutex<LibraryIndex>,
     stations: Vec<Mutex<StationPlayer>>,
     station_names: Vec<String>,
     by_adat: HashMap<u32, usize>,
@@ -333,16 +365,6 @@ fn runtime() -> Option<&'static Runtime> {
         .as_ref()
 }
 
-fn resolve_root_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("VICTORY_CUSTOM_RADIO_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return dir;
-    }
-    PathBuf::from("local/custom_radio")
-}
-
 fn parse_adat_id(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     let hex = trimmed
@@ -352,12 +374,49 @@ fn parse_adat_id(raw: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
+fn tracks_from_library_playlist(root: &Path, pl: &LibraryPlaylist) -> Vec<TrackMeta> {
+    pl.tracks
+        .iter()
+        .filter_map(|tr| {
+            if tr.local_path.is_empty() {
+                return None;
+            }
+            let full_path = root.join(&tr.local_path);
+            if tr.id.starts_with("local:") {
+                parse_track(&full_path)
+            } else {
+                Some(TrackMeta::Remote(RemoteTrack {
+                    id: tr.id.clone(),
+                    title: if tr.title.is_empty() {
+                        tr.id.clone()
+                    } else {
+                        tr.title.clone()
+                    },
+                    artist: tr.artist.clone(),
+                    path: full_path,
+                }))
+            }
+        })
+        .collect()
+}
+
+fn find_library_playlist<'a>(lib: &'a LibraryIndex, query: &str) -> Option<&'a LibraryPlaylist> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    lib.playlists
+        .iter()
+        .find(|p| p.id == q || p.name.eq_ignore_ascii_case(q))
+}
+
 fn load_runtime() -> Result<Option<Runtime>, String> {
-    let root = resolve_root_dir();
+    let root = radio::radio_root();
     if !root.is_dir() {
         return Ok(None);
     }
     let env_all = std::env::var("VICTORY_CUSTOM_RADIO_ALL").is_ok_and(|v| v.trim() == "1");
+    let library = radio::load_library(&root).unwrap_or_default();
     let manifest_path = root.join("stations.toml");
     let manifest: Manifest = if manifest_path.is_file() {
         let text = fs::read_to_string(&manifest_path)
@@ -376,6 +435,7 @@ fn load_runtime() -> Result<Option<Runtime>, String> {
                 folder: default_folder.to_owned(),
                 adat_ids: vec!["*".to_owned()],
                 shuffle: false,
+                navidrome_playlist: String::new(),
             }],
         }
     };
@@ -386,19 +446,40 @@ fn load_runtime() -> Result<Option<Runtime>, String> {
     let mut override_all = env_all;
 
     for entry in manifest.station {
-        let folder = root.join(&entry.folder);
-        let tracks = scan_station_folder(&folder);
+        let mut playlist_id = format!("local:{}", entry.name);
+        let mut playlist_name = entry.name.clone();
+        let mut tracks = Vec::new();
+
+        if !entry.navidrome_playlist.is_empty()
+            && let Some(pl) = find_library_playlist(&library, &entry.navidrome_playlist)
+        {
+            playlist_id = pl.id.clone();
+            playlist_name = pl.name.clone();
+            tracks = tracks_from_library_playlist(&root, pl);
+        }
+        if tracks.is_empty() {
+            let folder = root.join(&entry.folder);
+            tracks = scan_station_folder(&folder);
+        }
+        if tracks.is_empty()
+            && let Some(pl) = library.playlists.first()
+        {
+            playlist_id = pl.id.clone();
+            playlist_name = pl.name.clone();
+            tracks = tracks_from_library_playlist(&root, pl);
+        }
         if tracks.is_empty() {
             tracing::warn!(
                 station = entry.name,
-                folder = %folder.display(),
-                "custom_radio: station has no valid .opus/.wav tracks; skipping"
+                folder = %root.join(&entry.folder).display(),
+                "custom_radio: station has no valid local or Navidrome tracks; skipping"
             );
             continue;
         }
         let idx = stations.len();
         tracing::info!(
             station = entry.name,
+            playlist = playlist_name,
             tracks = tracks.len(),
             shuffle = entry.shuffle,
             "custom_radio: loaded station"
@@ -413,22 +494,45 @@ fn load_runtime() -> Result<Option<Runtime>, String> {
             }
         }
         station_names.push(entry.name.clone());
-        stations.push(Mutex::new(StationPlayer::new(
-            entry.name,
-            tracks,
-            entry.shuffle,
-        )));
+        let mut player = StationPlayer::new(entry.name, tracks, entry.shuffle);
+        player.root = root.clone();
+        player.playlist_id = playlist_id;
+        player.playlist_name = playlist_name;
+        stations.push(Mutex::new(player));
     }
 
     if stations.is_empty() {
         return Ok(None);
     }
+    if let Ok(first) = stations[0].lock() {
+        first.publish_status();
+    }
     Ok(Some(Runtime {
+        root,
         override_all,
+        library: Mutex::new(library),
         stations,
         station_names,
         by_adat,
     }))
+}
+
+fn parse_track(p: &Path) -> Option<TrackMeta> {
+    let ext = p.extension().and_then(|e| e.to_str())?;
+    let res = if ext.eq_ignore_ascii_case("opus") {
+        parse_opus(p).map(TrackMeta::Opus)
+    } else if ext.eq_ignore_ascii_case("wav") {
+        parse_wav(p).map(TrackMeta::Wav)
+    } else {
+        return None;
+    };
+    match res {
+        Ok(track) => Some(track),
+        Err(why) => {
+            tracing::warn!(path = %p.display(), why, "custom_radio: skipping track");
+            None
+        }
+    }
 }
 
 fn scan_station_folder(folder: &Path) -> Vec<TrackMeta> {
@@ -446,27 +550,7 @@ fn scan_station_folder(folder: &Path) -> Vec<TrackMeta> {
         })
         .collect();
     paths.sort();
-    paths
-        .into_iter()
-        .filter_map(|p| {
-            let is_opus = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("opus"));
-            let res = if is_opus {
-                parse_opus(&p).map(TrackMeta::Opus)
-            } else {
-                parse_wav(&p).map(TrackMeta::Wav)
-            };
-            match res {
-                Ok(track) => Some(track),
-                Err(why) => {
-                    tracing::warn!(path = %p.display(), why, "custom_radio: skipping track");
-                    None
-                }
-            }
-        })
-        .collect()
+    paths.into_iter().filter_map(|p| parse_track(&p)).collect()
 }
 
 fn read_ogg_page(
@@ -728,13 +812,76 @@ impl StationPlayer {
             .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
             ^ 0x517c_c1b7_2722_0a95;
         StationPlayer {
+            root: PathBuf::new(),
+            playlist_id: format!("local:{name}"),
+            playlist_name: name.clone(),
             name,
             tracks,
             shuffle,
+            paused: false,
+            buffering: false,
+            initial_pick_done: false,
             track_idx: 0,
             rng_state: seed.max(1),
             active: None,
+            last_req_at: None,
+            last_req_id: String::new(),
         }
+    }
+
+    fn publish_status(&self) {
+        let cur = self.tracks.get(self.track_idx);
+        let title = cur.map_or("", TrackMeta::title);
+        let artist = cur.map_or("", TrackMeta::artist);
+        radio::update_player_status(PlayerStatus {
+            enabled: true,
+            active_station: self.name.clone(),
+            active_playlist_id: self.playlist_id.clone(),
+            active_playlist_name: self.playlist_name.clone(),
+            track_title: title.to_owned(),
+            track_artist: artist.to_owned(),
+            queue_pos: self.track_idx,
+            queue_len: self.tracks.len(),
+            paused: self.paused,
+            buffering: self.buffering,
+            shuffle: self.shuffle,
+            seq: 0,
+        });
+        radio::set_playback_flags(self.paused, self.buffering);
+    }
+
+    fn lookahead_remote_ids(&self, start_idx: usize) -> Vec<String> {
+        let mut ids = Vec::new();
+        for offset in 0..=2 {
+            if self.tracks.is_empty() {
+                break;
+            }
+            let idx = (start_idx + offset) % self.tracks.len();
+            if let Some(id) = self.tracks[idx].remote_id() {
+                let s = id.to_owned();
+                if !ids.contains(&s) {
+                    ids.push(s);
+                }
+            }
+        }
+        ids
+    }
+
+    fn request_remote(&mut self, track_id: &str, force: bool) {
+        if self.root.as_os_str().is_empty() {
+            return;
+        }
+        let recently = self.last_req_id == track_id
+            && self
+                .last_req_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
+        if !force && recently {
+            return;
+        }
+        self.last_req_id = track_id.to_owned();
+        self.last_req_at = Some(Instant::now());
+        let ids = self.lookahead_remote_ids(self.track_idx);
+        let _ = radio::write_bridge_request(&self.root, &ids, false);
     }
 
     fn next_rand(&mut self) -> usize {
@@ -761,42 +908,65 @@ impl StationPlayer {
                     curr_loaded: false,
                 }))
             }
-            TrackMeta::Opus(o) => {
-                let file = File::open(&o.path).ok()?;
-                let mut reader = BufReader::with_capacity(64 << 10, file);
-                let mut packets = VecDeque::new();
-                let mut cur_packet = Vec::new();
-                // Skip OpusHead and optional OpusTags packets.
-                let _head = next_ogg_packet(&mut reader, &mut packets, &mut cur_packet).ok()??;
-                let tags = next_ogg_packet(&mut reader, &mut packets, &mut cur_packet).ok()?;
-                if let Some(pkt) = tags
-                    && !pkt.starts_with(b"OpusTags")
-                {
-                    packets.push_front(pkt);
+            TrackMeta::Opus(o) => Self::open_opus_file(&o.path, o.channels, o.pre_skip, o.gain_scale),
+            TrackMeta::Remote(r) => {
+                if !r.path.is_file() {
+                    return None;
                 }
-                let decoder = OpusDecoder::new(TARGET_RATE as i32, o.channels).ok()?;
-                Some(OpenTrack::Opus(OpenOpus {
-                    reader,
-                    decoder,
-                    channels: o.channels,
-                    pre_skip_left: o.pre_skip,
-                    gain_scale: o.gain_scale,
-                    packets,
-                    cur_packet,
-                    pcm: VecDeque::with_capacity(MAX_OPUS_FRAMES * 2),
-                    eof: false,
-                }))
+                let parsed = parse_opus(&r.path).ok()?;
+                Self::open_opus_file(
+                    &parsed.path,
+                    parsed.channels,
+                    parsed.pre_skip,
+                    parsed.gain_scale,
+                )
             }
         }
     }
 
+    fn open_opus_file(
+        path: &Path,
+        channels: usize,
+        pre_skip: usize,
+        gain_scale: f32,
+    ) -> Option<OpenTrack> {
+        let file = File::open(path).ok()?;
+        let mut reader = BufReader::with_capacity(64 << 10, file);
+        let mut packets = VecDeque::new();
+        let mut cur_packet = Vec::new();
+        // Skip OpusHead and optional OpusTags packets.
+        let _head = next_ogg_packet(&mut reader, &mut packets, &mut cur_packet).ok()??;
+        let tags = next_ogg_packet(&mut reader, &mut packets, &mut cur_packet).ok()?;
+        if let Some(pkt) = tags
+            && !pkt.starts_with(b"OpusTags")
+        {
+            packets.push_front(pkt);
+        }
+        let decoder = OpusDecoder::new(TARGET_RATE as i32, channels).ok()?;
+        Some(OpenTrack::Opus(OpenOpus {
+            reader,
+            decoder,
+            channels,
+            pre_skip_left: pre_skip,
+            gain_scale,
+            packets,
+            cur_packet,
+            pcm: VecDeque::with_capacity(MAX_OPUS_FRAMES * 2),
+            eof: false,
+        }))
+    }
+
     fn ensure_open(&mut self) -> Option<&mut OpenTrack> {
         if self.active.is_none() && !self.tracks.is_empty() {
-            if self.shuffle && self.tracks.len() > 1 {
-                self.track_idx = self.next_rand() % self.tracks.len();
+            if !self.initial_pick_done {
+                self.initial_pick_done = true;
+                if self.shuffle && self.tracks.len() > 1 {
+                    self.track_idx = self.next_rand() % self.tracks.len();
+                }
             }
             let meta = self.tracks[self.track_idx].clone();
             if let Some(opened) = Self::open_meta(&meta) {
+                self.buffering = false;
                 tracing::info!(
                     station = self.name,
                     track = meta.title(),
@@ -804,8 +974,20 @@ impl StationPlayer {
                     sample_rate = meta.sample_rate(),
                     "custom_radio: playing track"
                 );
-                victory_core::radio::set_track(&self.name, meta.title(), meta.artist());
+                radio::set_track(&self.name, meta.title(), meta.artist());
+                if let Some(id) = meta.remote_id() {
+                    self.request_remote(id, true);
+                }
+                self.publish_status();
                 self.active = Some(opened);
+            } else if let Some(remote_id) = meta.remote_id() {
+                if !self.buffering {
+                    self.buffering = true;
+                    radio::set_track(&self.name, meta.title(), meta.artist());
+                    self.publish_status();
+                }
+                self.request_remote(remote_id, false);
+                return None;
             } else {
                 self.advance_index();
             }
@@ -815,6 +997,8 @@ impl StationPlayer {
 
     fn advance_index(&mut self) {
         self.active = None;
+        self.buffering = false;
+        self.initial_pick_done = true;
         if self.tracks.is_empty() {
             return;
         }
@@ -826,7 +1010,25 @@ impl StationPlayer {
         }
     }
 
+    fn prev_index(&mut self) {
+        self.active = None;
+        self.buffering = false;
+        self.initial_pick_done = true;
+        if self.tracks.is_empty() {
+            return;
+        }
+        self.track_idx = if self.track_idx == 0 {
+            self.tracks.len() - 1
+        } else {
+            self.track_idx - 1
+        };
+    }
+
     fn fill_stereo_f32(&mut self, out: &mut [f32]) {
+        if self.paused {
+            out.fill(0.0);
+            return;
+        }
         let mut pos = 0;
         let frames_wanted = out.len() / 2;
         while pos < frames_wanted {
@@ -1147,6 +1349,64 @@ pub(crate) fn note_stream_stopped(stream: usize) {
     }
 }
 
+fn apply_player_actions(rt: &Runtime, player: &mut StationPlayer) {
+    let actions = radio::pop_actions();
+    if actions.is_empty() {
+        return;
+    }
+    for act in actions {
+        match act {
+            PlayerAction::TogglePause => {
+                player.paused = !player.paused;
+                player.publish_status();
+            }
+            PlayerAction::Next => {
+                player.paused = false;
+                player.advance_index();
+                let _ = player.ensure_open();
+            }
+            PlayerAction::Prev => {
+                player.paused = false;
+                player.prev_index();
+                let _ = player.ensure_open();
+            }
+            PlayerAction::ToggleShuffle => {
+                player.shuffle = !player.shuffle;
+                player.publish_status();
+            }
+            PlayerAction::ReloadLibrary => {
+                if let Ok(fresh) = radio::load_library(&rt.root) {
+                    *rt.library.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+                let _ = radio::write_bridge_request(&rt.root, &[], true);
+            }
+            PlayerAction::PlayPlaylistTrack {
+                playlist_id,
+                track_idx,
+            } => {
+                if let Ok(fresh) = radio::load_library(&rt.root) {
+                    *rt.library.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+                let lib = rt.library.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pl) = find_library_playlist(&lib, &playlist_id) {
+                    let next_tracks = tracks_from_library_playlist(&rt.root, pl);
+                    if !next_tracks.is_empty() {
+                        player.playlist_id = pl.id.clone();
+                        player.playlist_name = pl.name.clone();
+                        player.tracks = next_tracks;
+                        player.track_idx = track_idx.min(player.tracks.len() - 1);
+                        player.active = None;
+                        player.paused = false;
+                        player.buffering = false;
+                        player.initial_pick_done = true;
+                        let _ = player.ensure_open();
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Reads `frames` of 48 kHz interleaved stereo `f32` PCM (`2 * frames` floats)
 /// from custom station `station_idx`.
 pub(crate) fn read_stereo_f32(station_idx: usize, out: &mut [f32]) {
@@ -1161,11 +1421,15 @@ pub(crate) fn read_stereo_f32(station_idx: usize, out: &mut [f32]) {
     let mut guard = player.lock().unwrap_or_else(|e| e.into_inner());
     let switched_station =
         LAST_REPORTED_STATION.swap(station_idx, Ordering::Relaxed) != station_idx;
+    apply_player_actions(rt, &mut guard);
     guard.fill_stereo_f32(out);
-    if switched_station && let Some(meta) = guard.tracks.get(guard.track_idx) {
-        victory_core::radio::set_track(&guard.name, meta.title(), meta.artist());
+    if switched_station {
+        if let Some(meta) = guard.tracks.get(guard.track_idx) {
+            radio::set_track(&guard.name, meta.title(), meta.artist());
+        }
+        guard.publish_status();
     }
-    victory_core::radio::note_audio_tick();
+    radio::note_audio_tick();
 }
 
 #[cfg(test)]
@@ -1391,5 +1655,64 @@ adat_ids = [
         let (title, artist) = parse_opus_tags(&tags);
         assert_eq!(title.as_deref(), Some("Expensive Depression"));
         assert_eq!(artist.as_deref(), Some("Example Artist"));
+    }
+
+    #[test]
+    fn remote_buffering_writes_request_and_plays_once_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_file = dir.path().join("cache").join("tr1.opus");
+        let tracks = vec![TrackMeta::Remote(RemoteTrack {
+            id: "tr1".into(),
+            title: "Drive Home".into(),
+            artist: "Night Owl".into(),
+            path: cache_file.clone(),
+        })];
+        let mut player = StationPlayer::new("custom_1".into(), tracks, false);
+        player.root = dir.path().to_path_buf();
+
+        // While uncached, fill_stereo_f32 emits silence and asks the bridge to cache tr1.
+        let mut out = [1.0f32; 8];
+        player.fill_stereo_f32(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(player.buffering);
+        let req = fs::read_to_string(dir.path().join("bridge/request.toml")).unwrap();
+        assert!(req.contains("tr1"));
+
+        // Pause outputs silence and clears when resumed.
+        player.paused = true;
+        out.fill(0.5);
+        player.fill_stereo_f32(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Write a real cached Ogg Opus file and confirm seamless playback resumes.
+        fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        use opus_pure::{Application, OpusEncoder};
+        let mut head = Vec::with_capacity(19);
+        head.extend_from_slice(b"OpusHead");
+        head.push(1);
+        head.push(2);
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&48_000u32.to_le_bytes());
+        head.extend_from_slice(&0i16.to_le_bytes());
+        head.push(0);
+        let tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00";
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut enc = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut pkt = [0u8; 250];
+        let n = enc.encode(&tone, 960, &mut pkt).unwrap();
+        let mut ogg = Vec::new();
+        write_ogg_page(&mut ogg, 7, 0, 0x02, &head);
+        write_ogg_page(&mut ogg, 7, 1, 0x00, tags);
+        write_ogg_page(&mut ogg, 7, 2, 0x04, &pkt[..n]);
+        fs::write(&cache_file, ogg).unwrap();
+
+        player.paused = false;
+        let mut pcm = vec![0.0f32; 960 * 2];
+        player.fill_stereo_f32(&mut pcm);
+        let energy: f32 = pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32;
+        assert!(energy > 0.01, "cached remote track decoded, energy={energy}");
+        assert!(!player.buffering);
     }
 }

@@ -161,6 +161,42 @@ Any folder containing valid `.opus` or `.wav` tracks loads automatically. WAV
 files at other sample rates (such as 44.1 kHz) or PCM bit depths (16-bit, 24-bit,
 32-bit float) are converted/resampled cleanly on the fly.
 
+## Navidrome / OpenSubsonic streaming & `F7` Music Player HUD
+
+If you host your own music library with **Navidrome** (or any OpenSubsonic /
+Subsonic-compatible server, e.g. behind Symfonium), you can browse your
+playlists, starred tracks, and recent albums inside the game and stream tracks
+directly through GTA's radio audio pipeline:
+
+1. Link your Navidrome server (saved as a salted MD5 token with `chmod 600` in
+   git-ignored `local/custom_radio/navidrome.toml`—never plaintext passwords):
+
+```sh
+./tools/custom-radio.sh navidrome setup
+./tools/custom-radio.sh navidrome list
+```
+
+2. Optionally bind a Navidrome playlist straight onto a station (`navidrome_playlist`
+   in `stations.toml`) so it plays automatically when tuned:
+
+```sh
+./tools/custom-radio.sh navidrome bind "Synthwave Mix" --station custom_1 --last --shuffle
+```
+
+3. Play via `./run.sh play`. `run.sh` automatically runs
+   `tools/custom-radio.sh bridge` in the background on Linux so tracks stream
+   and pre-cache smoothly even when Wine runs inside `unshare -rnm`.
+
+### In-game player controls (`F7` / `F8`)
+
+- **`F7`**: Open/close the **Music Player** overlay—browse `[Local]` stations,
+  `[Navidrome]` playlists, `[Starred]` favorites, and `[Album]`s, trigger
+  Play/Pause, toggle Shuffle, refresh your Navidrome library, or jump directly to
+  any song (`Up`/`Down` move, `Enter`/`Right` play or open, `Left`/`Backspace`
+  go back, `F7`/`Esc` close).
+- **`F8`** / **`Shift+F8`**: Skip immediately to the **next** / **previous** track
+  without opening the player UI.
+
 ## On-screen "Now Playing" HUD
 
 The game's built-in radio wheel continues to show the original slot's title/artist

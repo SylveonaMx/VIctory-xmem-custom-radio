@@ -107,19 +107,40 @@ can mass-import straight onto a named preset or export/share your ID-only map
 - To override every stereo `ADAT` stream at once with your first playlist, pass
   `--all` on `import` or launch with `VICTORY_CUSTOM_RADIO_ALL=1`.
 
+#### Option D: Connect Navidrome / OpenSubsonic & open the `F7` Music Player
+
+If you run a self-hosted **Navidrome** / OpenSubsonic server (for example behind
+Symfonium), link it once (`local/custom_radio/navidrome.toml`, git-ignored,
+salted MD5 token only) and stream your playlists directly into the game:
+
+```sh
+./tools/custom-radio.sh navidrome setup
+./tools/custom-radio.sh navidrome list
+./tools/custom-radio.sh navidrome bind "My Playlist" --station custom_1 --shuffle
+```
+
+While playing (`./run.sh play`):
+- Press **`F7`** to open the interactive **Music Player** overlay—browse local
+  stations, Navidrome playlists, starred favorites, and albums, jump to any song,
+  pause/resume, or toggle shuffle.
+- Press **`F8`** / **`Shift+F8`** anytime to skip forward / back.
+- Press **`F4`** to toggle the **Now Playing** HUD box (appears only while your
+  custom radio is playing; configure `1` / `toast` / `0` via
+  `VICTORY_CUSTOM_RADIO_HUD` in the `F1` menu).
+
 ### 3. How it works & current limitations
 
-- **Audio pipeline ([custom_radio.rs](crates/victory-hle/src/modules/custom_radio.rs)):**
+- **Audio & Navidrome bridge ([custom_radio.rs](crates/victory-hle/src/modules/custom_radio.rs), [tools/custom-radio.sh](tools/custom-radio.sh)):**
   Records `audio.rpf` DirectStorage `ADAT` reads in [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs),
   matches newly activated stereo `xapu.dll` Opus packets in [apu.rs](crates/victory-hle/src/modules/apu.rs)
   back to their `ADAT` ID, and streams 48 kHz stereo `f32` PCM from local
-  `.opus` (decoded with `opus-pure`) or `.wav` tracks. `audio.rpf` stays untouched.
-- **Now Playing overlay ([panel.rs](crates/victory-gpu/src/host/panel.rs)):**
+  `.opus` / `.wav` tracks or on-demand cached Navidrome `.opus` tracks (`run.sh`
+  runs the host stream bridge automatically when `navidrome.toml` exists).
+- **In-game Music Player & Now Playing HUD ([panel.rs](crates/victory-gpu/src/host/panel.rs)):**
   Because GTA's native radio wheel reads encrypted internal metadata, VIctory
-  displays a translucent **Now Playing** box (using `.opus` `OpusTags` or
-  cleaned track names) **only while your custom station is actively playing**.
-  Press **`F4`** in-game to toggle it, or choose `1` / `toast` (6 s popup) /
-  `0` via `VICTORY_CUSTOM_RADIO_HUD` in the `F1` menu.
+  renders an **`F7` Music Player** drawer and an **`F4` Now Playing** box
+  (using `.opus` `OpusTags` / Navidrome metadata or cleaned track names) strictly
+  while custom radio audio is active.
 - **Radio wheel icons / station artwork:** Replacing station artwork is **not
   implemented yet**—icons are loaded from UI texture archives (`ttdb_ui.ttpf` /
   `textures.rpf`) using Xbox tiled GPU layouts and BCPack compression.
