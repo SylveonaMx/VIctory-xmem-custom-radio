@@ -211,6 +211,8 @@ vehicle, pause, or switch back to a vanilla station):
   - `toast`: pops up for 6 seconds whenever you tune onto the station or a new track starts.
   - `0`: disabled.
 - Reads `TITLE` and `ARTIST` metadata from Ogg `.opus` `OpusTags` when present, or falls back to a cleaned filename.
+- Shows a **16-band live spectrum visualizer** (toggleable via `F7` -> `Spectrum Visualizer` or `VICTORY_CUSTOM_RADIO_VIS=0`).
+- Automatically RMS-levels tracks down to game-radio headroom (`~-26 dBFS`), adjustable live from `0%` to `200%` (default `75%`) inside `F7` (`Radio Volume`) or `VICTORY_CUSTOM_RADIO_VOLUME`.
 
 ## Changing radio station icons / artwork
 
@@ -227,6 +229,8 @@ matching GPU/tiled surface.
 |---|---|
 | `VICTORY_CUSTOM_RADIO=1` | Enables custom radio stream matching and replacement |
 | `VICTORY_CUSTOM_RADIO_HUD=1\|toast\|0` | Controls the live Now Playing overlay (`F4` toggles in-game) |
+| `VICTORY_CUSTOM_RADIO_VOLUME=75` | Radio volume % over `-26 dBFS` auto-leveled headroom (`0`–`200`, live in `F7`) |
+| `VICTORY_CUSTOM_RADIO_VIS=1\|0` | Toggles the 16-band live spectrum visualizer in `F4` / `F7` |
 | `VICTORY_CUSTOM_RADIO_DIR=<path>` | Uses `<path>` instead of `local/custom_radio/` |
 | `VICTORY_CUSTOM_RADIO_ALL=1` | Overrides every stereo `ADAT` stream using the first station |
 | `VICTORY_RADIO_PROBE=1` | Diagnostic logging for DirectStorage `audio.rpf` reads, XMA, and XAPU streams |

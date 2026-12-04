@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -96,6 +96,9 @@ pub struct LibraryIndex {
     pub playlists: Vec<LibraryPlaylist>,
 }
 
+/// Default radio volume percentage (`75%` over `-25 dBFS` auto-leveled RMS).
+pub const DEFAULT_VOLUME_PCT: u32 = 75;
+
 /// Player control command sent by the `F7` HUD / `F8` hotkey to `victory-hle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerAction {
@@ -103,6 +106,8 @@ pub enum PlayerAction {
     Next,
     Prev,
     ToggleShuffle,
+    AdjustVolume(i32),
+    ToggleVisualizer,
     PlayPlaylistTrack { playlist_id: String, track_idx: usize },
     ReloadLibrary,
 }
@@ -121,6 +126,8 @@ pub struct PlayerStatus {
     pub paused: bool,
     pub buffering: bool,
     pub shuffle: bool,
+    pub volume_pct: u32,
+    pub visualizer: bool,
     pub seq: u64,
 }
 
@@ -154,6 +161,99 @@ static TRACK: Mutex<TrackState> = Mutex::new(TrackState {
 static PLAYER_SEQ: AtomicU64 = AtomicU64::new(1);
 static PLAYER_STATUS: Mutex<Option<PlayerStatus>> = Mutex::new(None);
 static ACTIONS: Mutex<VecDeque<PlayerAction>> = Mutex::new(VecDeque::new());
+static VOLUME_PCT: OnceLock<AtomicU32> = OnceLock::new();
+static VIS_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
+static SPECTRUM_LO: AtomicU64 = AtomicU64::new(0);
+static SPECTRUM_HI: AtomicU64 = AtomicU64::new(0);
+
+fn volume_cell() -> &'static AtomicU32 {
+    VOLUME_PCT.get_or_init(|| {
+        let initial = std::env::var("VICTORY_CUSTOM_RADIO_VOLUME")
+            .ok()
+            .and_then(|v| v.trim().trim_end_matches('%').parse::<u32>().ok())
+            .map_or(DEFAULT_VOLUME_PCT, |v| v.min(200));
+        AtomicU32::new(initial)
+    })
+}
+
+fn vis_cell() -> &'static AtomicBool {
+    VIS_ENABLED.get_or_init(|| {
+        let off = std::env::var("VICTORY_CUSTOM_RADIO_VIS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        AtomicBool::new(!off)
+    })
+}
+
+/// Returns the custom radio volume percentage (`0..=200`, default `75`).
+pub fn volume_pct() -> u32 {
+    volume_cell().load(Ordering::Relaxed)
+}
+
+/// Sets custom radio volume percentage (`0..=200`) immediately.
+pub fn set_volume_pct(pct: u32) -> u32 {
+    let clamped = pct.min(200);
+    volume_cell().store(clamped, Ordering::Relaxed);
+    clamped
+}
+
+/// Applies `VICTORY_CUSTOM_RADIO_VOLUME` string changes live from the `F1` menu.
+pub fn set_volume_str(raw: &str) {
+    if let Ok(v) = raw.trim().trim_end_matches('%').parse::<u32>() {
+        set_volume_pct(v);
+    } else if raw.trim().is_empty() {
+        set_volume_pct(DEFAULT_VOLUME_PCT);
+    }
+}
+
+/// Adjusts custom radio volume by `delta` percentage points (clamped `0..=200`).
+pub fn adjust_volume(delta: i32) -> u32 {
+    let cur = volume_pct() as i32;
+    set_volume_pct((cur + delta).clamp(0, 200) as u32)
+}
+
+/// Returns whether the spectrum visualizer is enabled (`VICTORY_CUSTOM_RADIO_VIS`).
+pub fn visualizer_enabled() -> bool {
+    vis_cell().load(Ordering::Relaxed)
+}
+
+/// Sets visualizer visibility immediately (`1`/`0`).
+pub fn set_visualizer_str(raw: &str) {
+    let off = matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false");
+    vis_cell().store(!off, Ordering::Relaxed);
+}
+
+/// Toggles the spectrum visualizer on/off.
+pub fn toggle_visualizer() -> bool {
+    let next = !visualizer_enabled();
+    vis_cell().store(next, Ordering::Relaxed);
+    next
+}
+
+/// Publishes 16 quantized (`0..=255`) live spectrum analyzer bars atomically.
+pub fn set_spectrum(bands: &[u8; 16]) {
+    let lo = u64::from_le_bytes(bands[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bands[8..16].try_into().unwrap());
+    SPECTRUM_LO.store(lo, Ordering::Relaxed);
+    SPECTRUM_HI.store(hi, Ordering::Relaxed);
+}
+
+/// Returns the latest 16 spectrum bands (`0` if inactive or disabled).
+pub fn spectrum() -> [u8; 16] {
+    if !visualizer_enabled() || !is_audio_active() {
+        return [0; 16];
+    }
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&SPECTRUM_LO.load(Ordering::Relaxed).to_le_bytes());
+    out[8..16].copy_from_slice(&SPECTRUM_HI.load(Ordering::Relaxed).to_le_bytes());
+    out
+}
+
+/// Returns `true` when custom radio PCM has streamed recently.
+pub fn is_audio_active() -> bool {
+    let last = LAST_AUDIO_MS.load(Ordering::Relaxed);
+    last != 0 && elapsed_ms().saturating_sub(last) <= ACTIVE_TIMEOUT_MS
+}
 
 fn elapsed_ms() -> u64 {
     let start = START.get_or_init(Instant::now);
@@ -265,6 +365,8 @@ pub fn note_audio_tick() {
 /// Clears active playback immediately when no mapped custom streams remain active.
 pub fn mark_inactive() {
     LAST_AUDIO_MS.store(0, Ordering::Relaxed);
+    SPECTRUM_LO.store(0, Ordering::Relaxed);
+    SPECTRUM_HI.store(0, Ordering::Relaxed);
 }
 
 /// Returns the visible Now Playing info if enabled and custom radio is active.
@@ -445,5 +547,28 @@ local_path = "cache/tr_42.opus"
             pop_actions(),
             vec![PlayerAction::TogglePause, PlayerAction::Next]
         );
+    }
+
+    #[test]
+    fn packs_spectrum_clamps_volume_and_toggles_visualizer() {
+        let _g = TEST_LOCK.lock().unwrap();
+        set_volume_pct(DEFAULT_VOLUME_PCT);
+        assert_eq!(adjust_volume(50), 125);
+        assert_eq!(adjust_volume(1000), 200);
+        assert_eq!(adjust_volume(-1000), 0);
+        set_volume_pct(DEFAULT_VOLUME_PCT);
+
+        set_visualizer_str("1");
+        assert!(visualizer_enabled());
+        note_audio_tick();
+        let bands = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 255];
+        set_spectrum(&bands);
+        assert_eq!(spectrum(), bands);
+
+        assert!(!toggle_visualizer());
+        assert_eq!(spectrum(), [0; 16]);
+        set_visualizer_str("1");
+        mark_inactive();
+        assert_eq!(spectrum(), [0; 16]);
     }
 }

@@ -45,6 +45,8 @@ choices or the accepted range.
 | `MUTE` | unset | 0, 1 | `1`: no sound |
 | `VICTORY_CUSTOM_RADIO` | unset | 0, 1 | Replaces mapped in-game radio ADAT streams with local playlists (see [Custom radio](CUSTOM_RADIO.md)) |
 | `VICTORY_CUSTOM_RADIO_HUD` | `1` | 1, toast, 0 | On-screen Now Playing box while tuned to a custom radio station (`F4` toggles in-game) |
+| `VICTORY_CUSTOM_RADIO_VOLUME` | `75` | 0 to 200 | Custom radio volume % over auto-leveled `-26 dBFS` headroom (live in `F7`) |
+| `VICTORY_CUSTOM_RADIO_VIS` | `1` | 0, 1 | Shows 16-band spectrum visualizer bars in the `F4` / `F7` HUDs |
 | `VICTORY_CUSTOM_RADIO_DIR` | unset | path | Custom radio directory override (default: `local/custom_radio`) |
 | `VICTORY_CUSTOM_RADIO_ALL` | unset | 0, 1 | Overrides every stereo ADAT stream with the first loaded station |
 

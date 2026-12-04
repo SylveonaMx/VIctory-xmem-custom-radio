@@ -130,23 +130,27 @@ While playing (`./run.sh play`):
 
 ### 3. How it works & current limitations
 
-- **Audio & Navidrome bridge ([custom_radio.rs](crates/victory-hle/src/modules/custom_radio.rs), [tools/custom-radio.sh](tools/custom-radio.sh)):**
+- **Audio leveling & Navidrome bridge ([custom_radio.rs](crates/victory-hle/src/modules/custom_radio.rs), [tools/custom-radio.sh](tools/custom-radio.sh)):**
   Records `audio.rpf` DirectStorage `ADAT` reads in [dstorage.rs](crates/victory-hle/src/modules/dstorage.rs),
   matches newly activated stereo `xapu.dll` Opus packets in [apu.rs](crates/victory-hle/src/modules/apu.rs)
   back to their `ADAT` ID, and streams 48 kHz stereo `f32` PCM from local
   `.opus` / `.wav` tracks or on-demand cached Navidrome `.opus` tracks (`run.sh`
   runs the host stream bridge automatically when `navidrome.toml` exists).
-- **In-game Music Player & Now Playing HUD ([panel.rs](crates/victory-gpu/src/host/panel.rs)):**
+  Outputs are RMS-leveled cleanly to game-radio headroom and scaled by
+  `VICTORY_CUSTOM_RADIO_VOLUME` (adjustable live inside `F7`) so songs sit
+  underneath dialogue and SFX.
+- **In-game Music Player, Now Playing & Visualizer ([panel.rs](crates/victory-gpu/src/host/panel.rs)):**
   Because GTA's native radio wheel reads encrypted internal metadata, VIctory
   renders an **`F7` Music Player** drawer and an **`F4` Now Playing** box
-  (using `.opus` `OpusTags` / Navidrome metadata or cleaned track names) strictly
-  while custom radio audio is active.
+  with a **16-band live spectrum visualizer** (toggleable via `F7` or
+  `VICTORY_CUSTOM_RADIO_VIS`) strictly while custom radio audio is active.
 - **Radio wheel icons / station artwork:** Replacing station artwork is **not
   implemented yet**—icons are loaded from UI texture archives (`ttdb_ui.ttpf` /
   `textures.rpf`) using Xbox tiled GPU layouts and BCPack compression.
 - **Full guide:** See [docs/CUSTOM_RADIO.md](docs/CUSTOM_RADIO.md) for all CLI
   flags, `stations.toml` syntax, environment toggles (`VICTORY_CUSTOM_RADIO`,
-  `VICTORY_CUSTOM_RADIO_HUD`, `VICTORY_CUSTOM_RADIO_DIR`,
+  `VICTORY_CUSTOM_RADIO_HUD`, `VICTORY_CUSTOM_RADIO_VOLUME`,
+  `VICTORY_CUSTOM_RADIO_VIS`, `VICTORY_CUSTOM_RADIO_DIR`,
   `VICTORY_CUSTOM_RADIO_ALL`), and diagnostic logging (`VICTORY_RADIO_PROBE=1`).
 
 ---

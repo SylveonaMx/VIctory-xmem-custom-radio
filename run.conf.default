@@ -377,6 +377,16 @@ VICTORY_CUSTOM_RADIO=
 # label: Custom radio now playing
 VICTORY_CUSTOM_RADIO_HUD=
 
+# Custom radio output volume percentage (scaled cleanly to match game SFX/dialogue;
+# also adjustable live inside F7 Music Player).
+# choices: 15|25|40|50|75|100|125|150|200
+# label: Custom radio volume (%)
+VICTORY_CUSTOM_RADIO_VOLUME=75
+
+# Show live 16-band spectrum visualizer bars inside the Now Playing HUD and F7 player.
+# label: Custom radio visualizer
+VICTORY_CUSTOM_RADIO_VIS=
+
 # No sound.
 # label: Mute sound
 MUTE=

@@ -22,6 +22,14 @@ const ADAT_BLOCK_BYTES: u64 = 0x80000; // 512 KiB
 const MAX_ADAT_RANGES: usize = 512;
 const MAX_RING_BYTES: usize = 16 << 20; // 16 MiB rolling cache of recent stereo ADAT chunks
 const MAX_RING_CHUNKS: usize = 32;
+/// Broadcast-headroom RMS target (~`-26 dBFS`) so custom songs match game SFX/dialogue.
+const TARGET_RMS: f32 = 0.050;
+const INITIAL_ENV_RMS_SQ: f32 = 0.15 * 0.15;
+const VIS_SAMPLES: usize = 512;
+const VIS_BAND_HZ: [f32; 16] = [
+    55.0, 85.0, 130.0, 195.0, 290.0, 420.0, 620.0, 900.0, 1300.0, 1900.0, 2700.0, 3800.0, 5200.0,
+    7000.0, 9200.0, 12000.0,
+];
 
 /// Marker `0x0008_0000, 0x0000_0001` preceded by the ADAT 512 KiB block count.
 const BLOCK_COUNT_MARKER: [u8; 8] = [0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00];
@@ -276,6 +284,66 @@ struct OpenOpus {
     eof: bool,
 }
 
+struct SpectrumAnalyzer {
+    ring: [f32; VIS_SAMPLES],
+    pos: usize,
+    bars: [f32; 16],
+}
+
+impl SpectrumAnalyzer {
+    fn new() -> Self {
+        Self {
+            ring: [0.0; VIS_SAMPLES],
+            pos: 0,
+            bars: [0.0; 16],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bars.fill(0.0);
+        radio::set_spectrum(&[0; 16]);
+    }
+
+    /// Feeds interleaved stereo PCM, computes 16 logarithmic Goertzel bands,
+    /// and publishes quantized `0..=255` levels to `victory_core::radio`.
+    fn push_and_publish(&mut self, stereo: &[f32]) {
+        for frame in stereo.chunks_exact(2) {
+            self.ring[self.pos] = 0.5 * (frame[0] + frame[1]);
+            self.pos = (self.pos + 1) % VIS_SAMPLES;
+        }
+        if !radio::visualizer_enabled() {
+            return;
+        }
+        let n = VIS_SAMPLES as f32;
+        let mut out = [0u8; 16];
+        for (b, &freq) in VIS_BAND_HZ.iter().enumerate() {
+            let omega = std::f32::consts::TAU * freq / TARGET_RATE as f32;
+            let coeff = 2.0 * omega.cos();
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for i in 0..VIS_SAMPLES {
+                let sample = self.ring[(self.pos + i) % VIS_SAMPLES];
+                let hann = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n).cos();
+                let s0 = sample * hann + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            let mag = power.sqrt() / (n * 0.25);
+            let db = 20.0 * mag.max(1e-5).log10();
+            let tilt_db = (b as f32) * 0.45;
+            let target = ((db + tilt_db + 46.0) / 40.0).clamp(0.0, 1.0);
+            self.bars[b] = if target > self.bars[b] {
+                self.bars[b] * 0.40 + target * 0.60
+            } else {
+                self.bars[b] * 0.80 + target * 0.20
+            };
+            out[b] = (self.bars[b].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        radio::set_spectrum(&out);
+    }
+}
+
 struct StationPlayer {
     root: PathBuf,
     name: String,
@@ -291,6 +359,8 @@ struct StationPlayer {
     active: Option<OpenTrack>,
     last_req_at: Option<Instant>,
     last_req_id: String,
+    env_rms_sq: f32,
+    spectrum: SpectrumAnalyzer,
 }
 
 struct Runtime {
@@ -826,6 +896,8 @@ impl StationPlayer {
             active: None,
             last_req_at: None,
             last_req_id: String::new(),
+            env_rms_sq: INITIAL_ENV_RMS_SQ,
+            spectrum: SpectrumAnalyzer::new(),
         }
     }
 
@@ -845,6 +917,8 @@ impl StationPlayer {
             paused: self.paused,
             buffering: self.buffering,
             shuffle: self.shuffle,
+            volume_pct: radio::volume_pct(),
+            visualizer: radio::visualizer_enabled(),
             seq: 0,
         });
         radio::set_playback_flags(self.paused, self.buffering);
@@ -967,6 +1041,7 @@ impl StationPlayer {
             let meta = self.tracks[self.track_idx].clone();
             if let Some(opened) = Self::open_meta(&meta) {
                 self.buffering = false;
+                self.env_rms_sq = INITIAL_ENV_RMS_SQ;
                 tracing::info!(
                     station = self.name,
                     track = meta.title(),
@@ -1042,6 +1117,29 @@ impl StationPlayer {
                 continue;
             }
             pos += produced;
+        }
+    }
+
+    /// Computes live spectrum bars and smoothly levels PCM volume down to game
+    /// radio headroom (`TARGET_RMS`) scaled by `radio::volume_pct()`.
+    fn finalize_output(&mut self, out: &mut [f32]) {
+        if out.is_empty() || self.paused || self.buffering {
+            self.spectrum.reset();
+            out.fill(0.0);
+            return;
+        }
+        self.spectrum.push_and_publish(out);
+
+        let block_sq = out.iter().map(|&s| s * s).sum::<f32>() / out.len() as f32;
+        if block_sq > 1e-6 {
+            let alpha = if block_sq > self.env_rms_sq { 0.18 } else { 0.015 };
+            self.env_rms_sq += alpha * (block_sq - self.env_rms_sq);
+        }
+        let rms = self.env_rms_sq.sqrt().max(0.025);
+        let auto_gain = (TARGET_RMS / rms).clamp(0.12, 1.35);
+        let gain = auto_gain * (radio::volume_pct() as f32 / 100.0);
+        for s in out.iter_mut() {
+            *s = (*s * gain).clamp(-0.95, 0.95);
         }
     }
 }
@@ -1374,6 +1472,16 @@ fn apply_player_actions(rt: &Runtime, player: &mut StationPlayer) {
                 player.shuffle = !player.shuffle;
                 player.publish_status();
             }
+            PlayerAction::AdjustVolume(delta) => {
+                radio::adjust_volume(delta);
+                player.publish_status();
+            }
+            PlayerAction::ToggleVisualizer => {
+                if !radio::toggle_visualizer() {
+                    player.spectrum.reset();
+                }
+                player.publish_status();
+            }
             PlayerAction::ReloadLibrary => {
                 if let Ok(fresh) = radio::load_library(&rt.root) {
                     *rt.library.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
@@ -1423,6 +1531,7 @@ pub(crate) fn read_stereo_f32(station_idx: usize, out: &mut [f32]) {
         LAST_REPORTED_STATION.swap(station_idx, Ordering::Relaxed) != station_idx;
     apply_player_actions(rt, &mut guard);
     guard.fill_stereo_f32(out);
+    guard.finalize_output(out);
     if switched_station {
         if let Some(meta) = guard.tracks.get(guard.track_idx) {
             radio::set_track(&guard.name, meta.title(), meta.artist());
@@ -1714,5 +1823,36 @@ adat_ids = [
         let energy: f32 = pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32;
         assert!(energy > 0.01, "cached remote track decoded, energy={energy}");
         assert!(!player.buffering);
+    }
+
+    #[test]
+    fn levels_loud_pcm_and_publishes_frequency_spectrum() {
+        radio::set_volume_pct(radio::DEFAULT_VOLUME_PCT);
+        radio::set_visualizer_str("1");
+        radio::note_audio_tick();
+
+        let mut player = StationPlayer::new("gain_test".into(), Vec::new(), false);
+        let mut pcm: Vec<f32> = (0..960 * 2)
+            .map(|i| ((i / 2) as f32 * 420.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.95)
+            .collect();
+        let before_peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(before_peak > 0.9);
+
+        for _ in 0..8 {
+            for (i, s) in pcm.iter_mut().enumerate() {
+                *s = ((i / 2) as f32 * 420.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.95;
+            }
+            player.finalize_output(&mut pcm);
+        }
+        let after_peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            after_peak < 0.20,
+            "loud full-scale signal attenuated cleanly (after_peak={after_peak})"
+        );
+        let bands = radio::spectrum();
+        assert!(
+            bands[5] > 100 && bands[5] >= bands[15],
+            "420 Hz band (idx 5) energized: {bands:?}"
+        );
     }
 }

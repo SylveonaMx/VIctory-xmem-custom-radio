@@ -67,7 +67,7 @@ const MODE_NOTICE: u8 = 5;
 const NOTICE_SIZE: (u32, u32) = (360, 82);
 /// Custom radio Now Playing box shown while tuned to a mapped custom station.
 const MODE_RADIO: u8 = 6;
-const RADIO_SIZE: (u32, u32) = (360, 56);
+const RADIO_SIZE: (u32, u32) = (360, 74);
 /// Symfonium-style interactive Music Player drawer (`F7`).
 const MODE_PLAYER: u8 = 7;
 const PLAYER_WIDE: u32 = 660;
@@ -75,6 +75,8 @@ const PLAYER_ROWS: usize = 16;
 const PLAYER_HEAD: u32 = 62;
 const PLAYER_ROW: u32 = 15;
 const PLAYER_FOOT: u32 = 34;
+const PLAYER_ACTIONS: usize = 7;
+const VIS_REFRESH: Duration = Duration::from_millis(33);
 const PLAYER_SIZE: (u32, u32) = (
     PLAYER_WIDE,
     PLAYER_HEAD + PLAYER_ROW * PLAYER_ROWS as u32 + PLAYER_FOOT,
@@ -389,7 +391,7 @@ impl PlayerUi {
                 .get(pl_idx)
                 .map_or(1, |pl| 1 + pl.tracks.len())
         } else {
-            5 + self.library.playlists.len()
+            PLAYER_ACTIONS + self.library.playlists.len()
         }
     }
 
@@ -414,11 +416,32 @@ impl PlayerUi {
 
     fn back(&mut self) -> bool {
         if self.open_playlist.take().is_some() {
-            self.selected = 5;
+            self.selected = PLAYER_ACTIONS;
             self.clamp_selected();
             return true;
         }
         false
+    }
+
+    fn adjust(&mut self, dir: i32) -> bool {
+        if self.open_playlist.is_some() {
+            return if dir < 0 { self.back() } else { false };
+        }
+        match self.selected {
+            3 => {
+                radio::push_action(radio::PlayerAction::ToggleShuffle);
+                true
+            }
+            4 => {
+                radio::adjust_volume(dir * 5);
+                true
+            }
+            5 => {
+                radio::toggle_visualizer();
+                true
+            }
+            _ => false,
+        }
     }
 
     fn activate(&mut self) {
@@ -456,12 +479,18 @@ impl PlayerUi {
             2 => radio::push_action(radio::PlayerAction::Prev),
             3 => radio::push_action(radio::PlayerAction::ToggleShuffle),
             4 => {
+                radio::set_volume_pct(radio::DEFAULT_VOLUME_PCT);
+            }
+            5 => {
+                radio::toggle_visualizer();
+            }
+            6 => {
                 radio::push_action(radio::PlayerAction::ReloadLibrary);
                 let _ = radio::write_bridge_request(&self.root, &[], true);
                 self.reload();
             }
             row => {
-                let pl_idx = row - 5;
+                let pl_idx = row - PLAYER_ACTIONS;
                 if pl_idx < self.library.playlists.len() {
                     self.open_playlist = Some(pl_idx);
                     self.selected = usize::from(!self.library.playlists[pl_idx].tracks.is_empty());
@@ -543,9 +572,17 @@ impl PlayerKeys {
             ui.up();
         } else if pressed & (1 << 4) != 0 {
             ui.down();
-        } else if pressed & ((1 << 5) | (1 << 8)) != 0 {
+        } else if pressed & (1 << 5) != 0 {
+            if !ui.adjust(-1) {
+                ui.back();
+            }
+        } else if pressed & (1 << 8) != 0 {
             ui.back();
-        } else if pressed & ((1 << 6) | (1 << 7)) != 0 {
+        } else if pressed & (1 << 6) != 0 {
+            if !ui.adjust(1) {
+                ui.activate();
+            }
+        } else if pressed & (1 << 7) != 0 {
             ui.activate();
         }
         PLAYER_UI_CHANGED.store(true, Ordering::Relaxed);
@@ -658,6 +695,8 @@ impl MenuKeys {
                     match setting.name.as_str() {
                         "VICTORY_PANEL" => set_mode(mode_named(eff)),
                         "VICTORY_CUSTOM_RADIO_HUD" => radio::set_hud_mode_str(eff),
+                        "VICTORY_CUSTOM_RADIO_VOLUME" => radio::set_volume_str(eff),
+                        "VICTORY_CUSTOM_RADIO_VIS" => radio::set_visualizer_str(eff),
                         _ => {}
                     }
                 }
@@ -1862,6 +1901,31 @@ impl GdiSurface {
         }
     }
 
+    /// Renders 16 live logarithmic audio-spectrum equalizer bars inside `(x, y, w, h)`.
+    fn paint_spectrum(&self, x: i32, y: i32, w: i32, h: i32) {
+        let bands = radio::spectrum();
+        let count = bands.len() as i32;
+        let slot = (w / count).max(2);
+        let bar_w = (slot - 2).max(1);
+        for (i, &val) in bands.iter().enumerate() {
+            let bx = x + i as i32 * slot;
+            self.fill_rect(bx, y, bx + bar_w, y + h, COL_TRACK);
+            let bh = if val == 0 {
+                1
+            } else {
+                ((i32::from(val) * h + 127) / 255).clamp(1, h)
+            };
+            let col = if val >= 215 {
+                COL_AMBER
+            } else if val >= 140 {
+                COL_GREEN
+            } else {
+                COL_CYAN
+            };
+            self.fill_rect(bx, y + h - bh, bx + bar_w, y + h, col);
+        }
+    }
+
     /// Custom radio track/station Now Playing popup box.
     fn paint_radio(&self, info: &radio::NowPlaying) {
         let wide = RADIO_SIZE.0 as i32;
@@ -1894,6 +1958,9 @@ impl GdiSurface {
         if !info.artist.is_empty() {
             self.text(self.font_reg, 9, 36, room, &info.artist, COL_DIM);
         }
+        if radio::visualizer_enabled() {
+            self.paint_spectrum(9, 53, wide - 18, 15);
+        }
     }
 
     /// Interactive Symfonium-style Music Player overlay (`F7`).
@@ -1909,7 +1976,10 @@ impl GdiSurface {
             COL_BG,
         );
         self.fill_rect(0, 0, wide, 2, COL_CYAN);
-        self.text(self.font_head, 9, 6, 300, "Music Player", COL_TEXT);
+        self.text(self.font_head, 9, 6, 175, "Music Player", COL_TEXT);
+        if radio::visualizer_enabled() {
+            self.paint_spectrum(190, 7, 136, 15);
+        }
 
         let badge = if !st.enabled {
             ("OFFLINE".to_owned(), COL_DIM)
@@ -1995,8 +2065,10 @@ impl GdiSurface {
                     self.text(self.font_reg, 18, y, wide - 130, &label, lcol);
                     self.text(self.font_reg, wide - 102, y, 92, tag.0, tag.1);
                 }
-            } else if row < 5 {
+            } else if row < PLAYER_ACTIONS {
                 let shuffle_tag = if st.shuffle { "ON" } else { "OFF" };
+                let vol_pct = radio::volume_pct();
+                let vis_on = radio::visualizer_enabled();
                 let pause_lbl = if st.paused {
                     "Resume Playback"
                 } else {
@@ -2006,21 +2078,36 @@ impl GdiSurface {
                     0 => pause_lbl,
                     1 => "Next Track  (F8)",
                     2 => "Previous Track  (Shift+F8)",
-                    3 => {
-                        if st.shuffle {
-                            "Shuffle: ON"
-                        } else {
-                            "Shuffle: OFF"
-                        }
-                    }
+                    3 => "Shuffle",
+                    4 => "Radio Volume",
+                    5 => "Spectrum Visualizer",
                     _ => "Refresh Navidrome Library",
                 };
                 let col = if chosen { COL_AMBER } else { COL_CYAN };
                 self.text(self.font_bold, 18, y, 360, action_lbl, col);
-                if row == 3 {
-                    self.text(self.font_reg, wide - 102, y, 92, shuffle_tag, COL_GREEN);
+                match row {
+                    3 => {
+                        let s = format!("< {shuffle_tag} >");
+                        self.text(self.font_reg, wide - 118, y, 108, &s, COL_GREEN);
+                    }
+                    4 => {
+                        let v = format!("< {vol_pct}% >");
+                        self.text(self.font_reg, wide - 118, y, 108, &v, COL_GREEN);
+                    }
+                    5 => {
+                        let vt = if vis_on { "< ON >" } else { "< OFF >" };
+                        self.text(
+                            self.font_reg,
+                            wide - 118,
+                            y,
+                            108,
+                            vt,
+                            if vis_on { COL_GREEN } else { COL_DIM },
+                        );
+                    }
+                    _ => {}
                 }
-            } else if let Some(pl) = ui.library.playlists.get(row - 5) {
+            } else if let Some(pl) = ui.library.playlists.get(row - PLAYER_ACTIONS) {
                 let is_active = st.active_playlist_id == pl.id;
                 let col = if chosen || is_active { COL_TEXT } else { COL_DIM };
                 let kind_tag = match pl.kind.as_str() {
@@ -2498,6 +2585,7 @@ pub(super) struct Panel {
     radio_hud: Option<(GpuHud, u64)>,
     /// Interactive Music Player drawer (`F7`), and last rendered status seq.
     player_hud: Option<(GpuHud, u64)>,
+    last_vis_paint: Instant,
     keys: Hotkeys,
     menu_keys: MenuKeys,
     player_keys: PlayerKeys,
@@ -2527,6 +2615,7 @@ impl Panel {
             notice: None,
             radio_hud: None,
             player_hud: None,
+            last_vis_paint: now,
             keys: Hotkeys::default(),
             menu_keys: MenuKeys::default(),
             player_keys: PlayerKeys::default(),
@@ -2736,7 +2825,16 @@ impl Panel {
         {
             dirty = true;
         }
-        if dirty || *shown_seq != status.seq || !gpu.initialized {
+        let vis_tick = radio::visualizer_enabled()
+            && status.enabled
+            && !status.paused
+            && !status.buffering
+            && radio::is_audio_active()
+            && self.last_vis_paint.elapsed() >= VIS_REFRESH;
+        if dirty || *shown_seq != status.seq || !gpu.initialized || vis_tick {
+            if vis_tick {
+                self.last_vis_paint = Instant::now();
+            }
             *shown_seq = status.seq;
             if let Some(ui) = guard.as_ref() {
                 gpu.gdi.paint_player(ui, &status);
@@ -2780,7 +2878,14 @@ impl Panel {
         let Some((gpu, shown_seq)) = &mut self.radio_hud else {
             return;
         };
-        if *shown_seq != info.seq || !gpu.initialized {
+        let vis_tick = radio::visualizer_enabled()
+            && !info.paused
+            && !info.buffering
+            && self.last_vis_paint.elapsed() >= VIS_REFRESH;
+        if *shown_seq != info.seq || !gpu.initialized || vis_tick {
+            if vis_tick {
+                self.last_vis_paint = Instant::now();
+            }
             *shown_seq = info.seq;
             gpu.gdi.paint_radio(&info);
             gpu.upload();
@@ -3112,9 +3217,9 @@ local_path = "cache/tr_1.opus"
             lib_mtime: None,
             last_check: Instant::now(),
             open_playlist: None,
-            selected: 5,
+            selected: PLAYER_ACTIONS,
         };
-        assert_eq!(ui.row_count(), 6);
+        assert_eq!(ui.row_count(), PLAYER_ACTIONS + 1);
         ui.activate();
         assert_eq!(ui.open_playlist, Some(0));
         assert_eq!(ui.selected, 1);
@@ -3129,5 +3234,7 @@ local_path = "cache/tr_1.opus"
         ));
         assert!(ui.back());
         assert_eq!(ui.open_playlist, None);
+        ui.selected = 4;
+        assert!(ui.adjust(1));
     }
 }
