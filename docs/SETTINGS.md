@@ -32,6 +32,10 @@ choices or the accepted range.
 | `VICTORY_LATE_FENCE` | unset | 0, 1 | Submits behind in-flight cross-queue fences instead of draining on the CPU. Helps some 1% lows (empirical) |
 | `VICTORY_BAKE_SOURCES_ONLY` | unset | 0, 1 | Prepare a decoration bake's named textures and skip the broad pre-bake queue pass only for a complete recognized binding layout with successful preparation. Experimental. Missing inputs or failed preparation retain the broad pass |
 
+### Offline user
+
+Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned by the user API. The value accepts 1–15 printable ASCII bytes (quote it if it contains spaces); unset, empty or invalid values use `Player`. This does not change the local user ID or an Xbox account. Restart the game after changing it.
+
 ### Input and audio
 
 | Setting | Default | Values | Effect |

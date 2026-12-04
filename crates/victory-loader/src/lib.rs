@@ -37,6 +37,7 @@ pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]

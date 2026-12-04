@@ -1861,6 +1861,15 @@ pub(crate) fn line() -> Option<String> {
     if let Some(line) = residency::line() {
         tracing::info!("{line}");
     }
+    if let Some(line) = residency::reads_line() {
+        tracing::info!("{line}");
+    }
+    // (No lock of ours is held here; the census takes the textures' table
+    // alone and lets it go before the pages are looked up.)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(line) = residency::behind_line(&crate::resource::host_written_memory()) {
+        tracing::info!("{line}");
+    }
     Some(format!(
         "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB copied back by the card ({:.1} s); texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,

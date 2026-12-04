@@ -58,6 +58,31 @@ pub(crate) const XUID: u64 = 0x0009_0000_0000_0001;
 pub(crate) const LOCAL_ID: u64 = 1;
 const GAMERTAG: &str = "Player";
 
+/// Limit this offline name to 15 printable ASCII bytes for compatibility.
+fn parse_gamertag(value: Option<&str>) -> Option<&str> {
+    let text = value?.trim();
+    (!text.is_empty() && text.len() <= 15 && text.bytes().all(|b| (b' '..=b'~').contains(&b)))
+        .then_some(text)
+}
+
+fn gamertag() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let value = std::env::var("VICTORY_GAMERTAG").ok();
+        match parse_gamertag(value.as_deref()) {
+            Some(name) => name.to_owned(),
+            None => {
+                if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                    tracing::warn!(
+                        "VICTORY_GAMERTAG must contain 1-15 printable ASCII bytes; using Player"
+                    );
+                }
+                GAMERTAG.to_owned()
+            }
+        }
+    })
+}
+
 /// The only user; a handle is its address, duplicating and closing are free.
 pub(crate) struct User;
 static USER: User = User;
@@ -168,7 +193,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => gamertag(),
     };
     put_string(text, size, buffer, used)
 }
@@ -330,20 +355,100 @@ mod tests {
     use crate::modules::xgameruntime::method as slot;
 
     #[test]
+    fn configured_gamertag_rejects_invalid_values() {
+        assert_eq!(parse_gamertag(Some("Bowes 123")), Some("Bowes 123"));
+        assert_eq!(parse_gamertag(Some("")), None);
+        assert_eq!(parse_gamertag(Some("bad\0name")), None);
+        assert_eq!(parse_gamertag(Some("1234567890123456")), None);
+        assert_eq!(parse_gamertag(Some("名字")), None);
+    }
+
+    #[test]
+    fn configured_name_is_returned_for_each_gamertag_component() {
+        const CHILD: &str = "VICTORY_GAMERTAG_TEST_CHILD";
+        if let Ok(expected) = std::env::var(CHILD) {
+            type Gamertag =
+                extern "system" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
+            for (object, at) in [(&GAMERTAG_OBJECT, 0x18), (&OBJECT, 0x78)] {
+                let get = slot::<Gamertag>(object, at);
+                for component in 0..4 {
+                    let want = if component == 2 {
+                        ""
+                    } else {
+                        expected.as_str()
+                    };
+                    let mut out = [0xffu8; 16];
+                    let mut used = 0;
+                    assert_eq!(
+                        get(
+                            &OBJECT,
+                            std::ptr::null(),
+                            component,
+                            out.len(),
+                            out.as_mut_ptr(),
+                            &mut used
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(used, want.len() + 1);
+                    assert_eq!(&out[..used - 1], want.as_bytes());
+                    assert_eq!(out[used - 1], 0);
+                }
+            }
+            return;
+        }
+        for (input, expected) in [
+            (None, "Player"),
+            (Some(""), "Player"),
+            (Some("1234567890123456"), "Player"),
+            (Some("名字"), "Player"),
+            (Some("Bowes 123"), "Bowes 123"),
+            (Some("123456789012345"), "123456789012345"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "modules::xuser::tests::configured_name_is_returned_for_each_gamertag_component", "--nocapture"])
+                .env(CHILD, expected);
+            if let Some(value) = input {
+                command.env("VICTORY_GAMERTAG", value);
+            } else {
+                command.env_remove("VICTORY_GAMERTAG");
+            }
+            let output = command
+                .output()
+                .expect("start isolated gamertag test process");
+            assert!(
+                output.status.success(),
+                "input {input:?}: status {}
+stdout: {}
+stderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {
         type Gamertag =
             extern "system" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
         let this: This = &OBJECT;
         let user = std::ptr::null();
         // Classic, modern, modern suffix, unique modern; through both slots.
-        let expected: [&[u8]; 4] = [b"Player\0", b"Player\0", b"\0", b"Player\0"];
+        let actual = gamertag();
+        let expected = [actual, actual, "", actual];
         for (object, at) in [(&GAMERTAG_OBJECT, 0x18), (&OBJECT, 0x78)] {
             let get = slot::<Gamertag>(object, at);
             for (component, expected) in (0..).zip(expected) {
                 let (mut name, mut used) = ([0xff_u8; 16], 0);
                 let hr = get(this, user, component, 16, name.as_mut_ptr(), &mut used);
                 assert_eq!(hr, S_OK);
-                assert_eq!(&name[..used], expected, "component {component}");
+                assert_eq!(
+                    &name[..used - 1],
+                    expected.as_bytes(),
+                    "component {component}"
+                );
+                assert_eq!(name[used - 1], 0);
             }
         }
     }
@@ -378,9 +483,10 @@ mod tests {
         let mut used = 0;
         let get = slot::<Gamertag>(&GAMERTAG_OBJECT, 0x18);
         assert_eq!(get(this, handle, 0, 16, name.as_mut_ptr(), &mut used), S_OK);
-        assert_eq!(&name[..used], b"Player\0");
+        assert_eq!(&name[..used - 1], gamertag().as_bytes());
+        assert_eq!(name[used - 1], 0);
         assert_eq!(
-            get(this, handle, 0, 2, name.as_mut_ptr(), &mut used),
+            get(this, handle, 0, 0, name.as_mut_ptr(), &mut used),
             E_NOT_SUFFICIENT_BUFFER
         );
 
