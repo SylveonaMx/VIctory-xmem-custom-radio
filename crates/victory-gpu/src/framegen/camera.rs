@@ -107,8 +107,10 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
         return;
     }
     let from = address as usize;
-    // At submission, after the copies placed before it, as the GPU will see the buffer.
-    list.defer_host_read(from, 52 * 4, move || {
+    // At submission, after CPU-backed placed copies in this list, without blocking on
+    // unrelated in-flight shader writes (such as broad `write_pages` culling spans).
+    // `Sample::decode` and `Sample::matches` reject stale or incomplete buffers.
+    list.defer_host(move || {
         let mut bytes = [0; 52 * 4];
         if !crate::host::read_into(from as *const u8, &mut bytes) {
             return;
